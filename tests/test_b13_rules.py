@@ -53,3 +53,8 @@ def test_outcomes_have_the_stated_means_and_share_the_draws():
     W2, u2 = br.draws(3, 4, n)
     np.testing.assert_array_equal(W, W2); np.testing.assert_array_equal(u, u2)
     assert not np.array_equal(W, br.draws(3, 5, n)[0])
+
+
+def test_spread_of_the_estimated_effect():
+    s = br.spread(np.array([0.1, -0.1, 0.3]))
+    assert abs(s["tau_hat_mean"] - 0.1) < 1e-12 and abs(s["tau_hat_sd"] - 0.2) < 1e-12

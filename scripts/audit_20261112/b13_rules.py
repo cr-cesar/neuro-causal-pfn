@@ -15,7 +15,8 @@ Replicates of one rule measure sampling noise only; they are not 32 mechanisms.
 Rungs: 'oracle_a' (the rule's quantity as the single feature, TabPFN regressor fitted to the true effect),
 'oracle_e' (the 50 latents, same learner), and on outcomes with the latents (rung f): 'lr_et' (logistic
 regression and extra trees, one- and two-model), 'tabpfn' (S and T), 'causalpfn', 'dr', 'pfn:<checkpoint>'.
-The predictor of no effect is computed for every replicate. PEHE against tau on the test side.
+The predictor of no effect is computed for every replicate. PEHE against tau on the test side; each row also
+carries the mean and SD of the estimated effect over the test side.
 Output: one CSV per estimator, rows per (rule, replicate, pseudo-fold, estimator); aggregates only.
 """
 import argparse
@@ -59,6 +60,12 @@ def draws(r, k, n):
 def outcomes(tau, W, u):
     """Y ~ Bernoulli(0.5 + tau/2) under A and Bernoulli(0.5 - tau/2) under B, from the shared uniforms."""
     return (u < np.where(W == 1, 0.5 + tau / 2, 0.5 - tau / 2)).astype(int)
+
+
+def spread(t):
+    """Mean and SD over the test side of the estimated effect (for the null rule: does an estimator report one)."""
+    t = np.asarray(t, float)
+    return {"tau_hat_mean": float(t.mean()), "tau_hat_sd": float(t.std(ddof=1)) if len(t) > 1 else 0.0}
 
 
 def main(argv=None):
@@ -156,12 +163,12 @@ def main(argv=None):
                         t = np.full(len(ite), tau_tr[0])
                     else:
                         t = make().fit(sc.transform(Ftr), tau_tr).predict(sc.transform(Fte))
-                    rows.append({**base, "estimator": kind, "pehe": float(np.sqrt(np.mean((t - tau_te) ** 2)))})
+                    rows.append({**base, "estimator": kind, "pehe": float(np.sqrt(np.mean((t - tau_te) ** 2))), **spread(t)})
                     continue
                 for nm, fn in fns.items():
                     p1, p0 = fn(Xtr, Wd, Y, Xte)
                     t = np.asarray(p1, float).ravel() - np.asarray(p0, float).ravel()
-                    rows.append({**base, "estimator": nm, "pehe": float(np.sqrt(np.mean((t - tau_te) ** 2)))})
+                    rows.append({**base, "estimator": nm, "pehe": float(np.sqrt(np.mean((t - tau_te) ** 2))), **spread(t)})
         print(f"  replicate {r + 1}/{a.replicates} done ({time.time() - t0:.0f}s)", flush=True)
     os.makedirs(a.out, exist_ok=True)
     df = pd.DataFrame(rows)
