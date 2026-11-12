@@ -21,6 +21,8 @@ nuisances that give the pseudo-outcome of a row are fitted on the other K - 1 fo
 The propensity is the known 0.5 unless ``propensity="estimate"`` (biased allocation only), in which case a
 cross-fitted logistic regression gives e(x), clipped to [clip, 1 - clip].
 """
+import atexit
+from collections import Counter
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -122,31 +124,49 @@ class DRLearner:
     (``final`` needs fit / predict)."""
 
     def __init__(self, nuisance: Callable, final: Callable, k: int = 5, propensity: Propensity = 0.5,
-                 seed: int = 0, clip: float = 0.01):
+                 seed: int = 0, clip: float = 0.01, label: str = "dr"):
         self.nuisance, self.final, self.k = nuisance, final, k
-        self.propensity, self.seed, self.clip = propensity, seed, clip
+        self.propensity, self.seed, self.clip, self.label = propensity, seed, clip, label
+        self.k_used: Counter = Counter()           # folds actually used per call (lowered for a small arm)
+        atexit.register(self.report)
+
+    def report(self) -> None:
+        if self.k_used:
+            print(f"{self.label}: {sum(self.k_used.values())} calls; cross-fitting folds used "
+                  + ", ".join(f"K={k}: {n}" for k, n in sorted(self.k_used.items())), flush=True)
 
     def __call__(self, Xtr, W, Y, Xte):
         Xtr, Xte = np.asarray(Xtr, float), np.asarray(Xte, float)
         W, Y = np.asarray(W).astype(int), np.asarray(Y).astype(int)
-        phi, _ = crossfit_pseudo_outcome(Xtr, W, Y, self.nuisance, self.k, self.propensity, self.seed, self.clip)
+        phi, folds = crossfit_pseudo_outcome(Xtr, W, Y, self.nuisance, self.k, self.propensity, self.seed, self.clip)
+        if not self.k_used:
+            print(f"{self.label}: K={self.k} requested, propensity {self.propensity}, clip {self.clip}", flush=True)
+        self.k_used[len(folds)] += 1
         m = self.final()
         m.fit(Xtr, phi)
+        if sum(self.k_used.values()) == 1:
+            print(f"{self.label}: final stage ensemble size {getattr(m, 'n_estimators_', getattr(m, 'n_estimators', '?'))}",
+                  flush=True)
         tau = np.clip(np.asarray(m.predict(Xte), float).ravel(), -1.0, 1.0)
         p0 = _fit_proba(self.nuisance, Xtr[W == 0], Y[W == 0], Xte)
         return p0 + tau, p0
 
 
-def make_tabpfn_dr(propensity: Propensity = 0.5, k: int = 5, n_estimators: int = 4, seed: int = 0,
+def make_tabpfn_dr(propensity: Propensity = 0.5, k: int = 5, n_estimators="auto", seed: int = 0,
                    device: Optional[str] = None) -> DRLearner:
     """The DR-learner of Brief 10 task 4 / Brief 13: TabPFN-3.5 classifiers as outcome models, a TabPFN-3.5
     regressor as the final stage, K = 5 folds. ``n_estimators`` is TabPFN's ensemble size (forward passes per
-    fit); with K = 5 one call makes 2K + 2 classifier fits and one regressor fit."""
+    fit), "auto" as in the panel's TabPFN (8 with tabpfn 9.2.0; the resolved value is logged at the first call);
+    with K = 5 one call makes 2K + 1 classifier fits and one regressor fit."""
     from tabpfn import TabPFNClassifier, TabPFNRegressor
 
     from neurocausalpfn.pfn.panel import _device
 
     dev = _device(device)
     kw = dict(device=dev, n_estimators=n_estimators, random_state=seed, ignore_pretraining_limits=True)
+    from neurocausalpfn.pfn.panel import _version
+
+    print(f"dr: TabPFN {_version('tabpfn')} on {dev}; outcome models TabPFNClassifier n_estimators={n_estimators}, "
+          f"final stage TabPFNRegressor n_estimators={n_estimators}; K={k}; propensity {propensity}", flush=True)
     return DRLearner(lambda: TabPFNClassifier(**kw), lambda: TabPFNRegressor(**kw), k=k,
                      propensity=propensity, seed=seed)

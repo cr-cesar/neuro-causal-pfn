@@ -498,6 +498,26 @@ def _fit_predict_one_model(Xtr, W, Y, Xte, name):
 MIN_N = 15   # prescription_processor.min_n: slices smaller than this are skipped
 
 
+def context_draw_settings() -> Tuple[int, int]:
+    """(cap, draw) from GILES_CONTEXT_CAP and GILES_CONTEXT_DRAW (Brief 13, analysis 3). Unset or 0: no cap,
+    and the scoring is unchanged."""
+    cap = int(os.environ.get("GILES_CONTEXT_CAP", "0").strip() or 0)
+    draw = int(os.environ.get("GILES_CONTEXT_DRAW", "0").strip() or 0)
+    return cap, draw
+
+
+def draw_context(W: np.ndarray, cap: int, seed: Sequence[int]) -> np.ndarray:
+    """Rows of a simulated train slice kept as the context of every estimator: ``cap // 2`` per arm, drawn
+    without replacement (an arm with fewer rows gives all of them), sorted. A slice of at most ``cap`` rows is
+    kept whole. Deterministic in ``seed``, so every estimator scored with the same seed sees the same rows."""
+    W = np.asarray(W).astype(int)
+    if cap <= 0 or len(W) <= cap:
+        return np.arange(len(W))
+    rng = np.random.default_rng(list(seed))
+    keep = [rng.choice(np.flatnonzero(W == w), min(cap // 2, int((W == w).sum())), replace=False) for w in (1, 0)]
+    return np.sort(np.concatenate(keep))
+
+
 # --------------------------------------------------------------------------- #
 # In-context estimators (Phase 2): scored inside the same replica
 # --------------------------------------------------------------------------- #
@@ -691,6 +711,11 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                     collect_sims.append({"filename": fn, "deficit": name, "fold": k,
                                          "y_true": yt, "W": int(w), "Y": int(y), **scenario})
             strata_te = strata_all[te_idx][mask_te] if strata_all is not None else None
+            # Brief 13 analysis 3: one arm-balanced context draw shared by every estimator of this slice
+            cap, draw = context_draw_settings()
+            if cap > 0:
+                keep = draw_context(W, cap, (k, d, cap, draw))
+                Xtr, W, Y = Xtr[keep], np.asarray(W)[keep], np.asarray(Y)[keep]
             for cname in classifiers:
                 in_context = cname in ESTIMATORS
                 for learner in (("in_context",) if in_context else learners):
@@ -707,6 +732,8 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                     # 7 Nov: PEHE against the CATE the cell implies (noisy cells:
                     # TE (1 - RE) instead of 1); identical to pehe_paper when TE = 1, RE = 0
                     row["pehe_implied"] = pehe(p1 - p0, implied_tau(true_ITE, scenario["TE"], scenario["RE"]))
+                    if cap > 0:
+                        row["context_cap"], row["context_draw"] = cap, draw
                     if strata_te is not None:
                         row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
                     results.append(row)

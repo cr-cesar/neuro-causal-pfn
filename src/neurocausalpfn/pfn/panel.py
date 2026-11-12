@@ -76,8 +76,11 @@ class LoggedClassifier:
         if self.name not in REPORTED:
             d = dict(self.info, d_in=int(np.shape(X)[1]), n_fit=int(len(X)))
             REPORTED[self.name] = d
+            # Brief 13: the ensemble size, as configured and as resolved by the first fit
+            used = getattr(self.model, "n_estimators_", None)
             print(f"{self.name} {d['version']}: model={d['model']} device={d['device']} "
-                  f"d_in={d['d_in']} n_fit={d['n_fit']} ({self.fit_seconds:.1f} s)", flush=True)
+                  f"d_in={d['d_in']} n_fit={d['n_fit']} n_estimators={d.get('n_estimators')}"
+                  f"{f' (used {used})' if used is not None else ''} ({self.fit_seconds:.1f} s)", flush=True)
         return self
 
     @property
