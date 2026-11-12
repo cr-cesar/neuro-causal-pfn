@@ -74,7 +74,17 @@ def build_masks(atlas_dir, second):
 
 
 def write_rep(template, out_dir, F, eid, label):
+    import json
+
     os.makedirs(out_dir, exist_ok=True)
+    meta_path = os.path.join(template, "meta.json")
+    if os.path.exists(meta_path):                  # the scorer reads folds, task and group mode from it
+        with open(meta_path) as f:
+            meta = json.load(f)
+        meta.update(eid=eid, label=label, dim=int(F.shape[1]), kind="b13_features",
+                    meta={"features": label, "template": os.path.abspath(template)})
+        with open(os.path.join(out_dir, "meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
     for path in sorted(glob.glob(os.path.join(glob.escape(template), "fold*.npz"))):
         with np.load(path, allow_pickle=False) as z:
             d = {k: z[k] for k in z.files}
