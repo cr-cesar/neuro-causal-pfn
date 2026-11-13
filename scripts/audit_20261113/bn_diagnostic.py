@@ -45,7 +45,7 @@ for s in ("receptor", "genetics"):
     pairs = gr.load_atlas_pairs(atlas_dir, s)
     for k in range(1, 17):
         for v, t in zip(pairs[k].vols, pairs[k].treatments):
-            thr[(s, k, t)] = int(np.round(v * gr.ROI_THRESH)) / v
+            thr[(s, k, int(t))] = int(np.round(v * gr.ROI_THRESH)) / v
 targets = [k for k in keys if k.startswith(("half:", "whole:"))]
 assert len(targets) == 80, len(targets)
 
