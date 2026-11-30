@@ -1,0 +1,282 @@
+"""Scenario grid of Brief 19, task 5: the rule module (protocol section 9, needs 2 and 3). DRAFT 1, written by the
+auditor on 24 Nov 2026 against `brief19/design/scenario_grid_protocol.md`. Not run on real data.
+
+What it holds, for the 16 cells of protocol section 8 ("If the budget is cut to a third"):
+
+- The five sharpness levels S0 to S4 of the two halves (structure H) at a threshold t (3, 5 or 8 %):
+    S0  step, by voxel count as label_images does: rint(c v) > round(t v)  (giles_replica.py at 69250c3, line 162)
+    S1  logistic, 10-90 % width 0.625 pp     S2  2.5 pp     S3  5 pp     (w = width / (2 ln 9), centre t)
+    S4  linear, min(c / (2 t), 1)
+  The effect is tau = s_A - s_B, with A the half mapped to treatment "1" (the larger one); P(Y = 1 | arm 1) = s_A,
+  P(Y = 1 | arm 0) = s_B (ideal scenario: TE 1, RE 0).
+- The rank rules on lesion volume (V) and on the centroid's coordinate on the first principal axis (P), inside each
+  trial's enrolled lesions. S0 and S4 are the threshold and graded shapes of `feature_rules.py` (0386acf), copied
+  here verbatim (the scorer tree on siena may not hold that file); S1 to S3 are logistic in rank units (widths 0.025,
+  0.10, 0.20). P(Y = 1 | arm 1) = 0.5 + tau / 2, P(Y = 1 | arm 0) = 0.5 - tau / 2.
+- The null rule N: tau = 0, P = 0.5 in both arms.
+- Common random numbers: per (seed, replicate, split, network) one stream; per listed image one allocation uniform and
+  one outcome uniform per arm. Every cell, level and estimator reads the same draws; a draw belongs to the image, not
+  to the pseudo-fold, so an image has the same outcome on every training side it sits on.
+- Binary outcome Y = 1[U_W < P_W]; continuous Y = P_W + 0.25 Phi^-1(U_W) (protocol section 2.2).
+
+Nothing here reads a file. Aggregates only leave the scorer; this module returns arrays to the runner.
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import numpy as np
+
+LN9 = float(np.log(9.0))
+SHARPNESS = ("S0", "S1", "S2", "S3", "S4")
+WIDTH_PP = {"S1": 0.625, "S2": 2.5, "S3": 5.0}          # 10-90 % width of the rise, percentage points of coverage
+RANK_WIDTH = {"S1": 0.025, "S2": 0.10, "S3": 0.20}       # the same for the rank rules, in rank units
+THRESHOLDS = {"T3": 0.03, "T5": 0.05, "T8": 0.08}
+ENROL_T = 0.05                                           # enrolment is fixed at 5 % in every cell (section 2.1)
+SIGMA_CONT = 0.25                                        # noise SD of the continuous outcome (section 2.2)
+STRUCTURES = ("H", "V", "P", "N")
+OUTCOMES = ("bin", "cont")
+SPLITS = ("receptor", "genetics")
+
+
+def logistic_scale(width: float) -> float:
+    """w such that 1 / (1 + exp(-(c - t) / w)) is 0.1 at t - width/2 and 0.9 at t + width/2."""
+    return float(width) / (2.0 * LN9)
+
+
+def _sigmoid(x):
+    x = np.asarray(x, dtype=np.float64)
+    out = np.empty_like(x)
+    pos = x >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+    e = np.exp(x[~pos])
+    out[~pos] = e / (1.0 + e)
+    return out
+
+
+# --------------------------------------------------------------------------- structure H: the two halves
+def voxel_counts(cov, vol):
+    """Covered voxels of a half from its stored coverage fraction: rint(cov * vol). The float32 coverage compared
+    with t directly flips maps that sit exactly on the count (s19_val.py, 19 Nov; draft3 plugin_reading.py)."""
+    return np.rint(np.asarray(cov, dtype=np.float64) * np.asarray(vol, dtype=np.float64)).astype(np.int64)
+
+
+def step_hits(cov, vol, t: float):
+    """S0: covered voxels > round(t * vol), the line of label_images (giles_replica.py at 69250c3, line 162)."""
+    return voxel_counts(cov, vol) > np.round(np.asarray(vol, dtype=np.float64) * t).astype(np.int64)
+
+
+def half_response(cov, vol, t: float, level: str) -> np.ndarray:
+    """s_h = g(c_h) of protocol section 2.2 for one half (vectorised over images; ``vol`` the half's volume)."""
+    c = np.asarray(cov, dtype=np.float64)
+    if level == "S0":
+        return step_hits(c, vol, t).astype(np.float64)
+    if level in WIDTH_PP:
+        w = logistic_scale(WIDTH_PP[level] / 100.0)
+        return _sigmoid((c - t) / w)
+    if level == "S4":
+        return np.minimum(c / (2.0 * t), 1.0)
+    raise ValueError(f"unknown sharpness level {level!r}; choose from {SHARPNESS}")
+
+
+def two_halves(cov_a, cov_b, vol_a, vol_b, t: float, level: str):
+    """(tau, p1, p0) for structure H: s_A - s_B, P(Y=1 | arm 1) = s_A, P(Y=1 | arm 0) = s_B."""
+    s_a = half_response(cov_a, vol_a, t, level)
+    s_b = half_response(cov_b, vol_b, t, level)
+    return s_a - s_b, s_a, s_b
+
+
+def enrolled(cov_a, cov_b, vol_a, vol_b):
+    """Trial enrolment, fixed in every cell: either half covered above 5 % (deficit_slice, giles_replica.py at
+    69250c3), by voxel count."""
+    return step_hits(cov_a, vol_a, ENROL_T) | step_hits(cov_b, vol_b, ENROL_T)
+
+
+def flag_disagreements(cov, vols, flags) -> int:
+    """Step 0, point 2: images x halves whose 5 % step recomputed from the coverage differs from the stored hit
+    flags. ``cov`` and ``flags`` [n_images, n_halves], ``vols`` [n_halves]. Must be 0."""
+    return int((step_hits(cov, np.asarray(vols)[None, :], ENROL_T) != np.asarray(flags, dtype=bool)).sum())
+
+
+# --------------------------------------------------------------------------- structures V and P: rank rules
+# average_ranks, rule_effect and principal_coordinate are copied verbatim from
+# src/neurocausalpfn/prior/feature_rules.py at 0386acf (test_rule_grid.py checks them against that file).
+def average_ranks(values: np.ndarray) -> np.ndarray:
+    """Ranks 1..n of ``values``; equal values share the mean of their positions."""
+    v = np.asarray(values, dtype=np.float64).ravel()
+    _, inverse, counts = np.unique(v, return_inverse=True, return_counts=True)
+    last = np.cumsum(counts)                       # last position of each distinct value
+    return (last - (counts - 1) / 2.0)[inverse]
+
+
+def rule_effect(values: np.ndarray, shape: str) -> np.ndarray:
+    """feature_rules.rule_effect (0386acf): ``threshold`` +1 / 0 / -1 by thirds of (r - 0.5) / n, ``graded``
+    (2 r - n - 1) / (n - 1)."""
+    if shape not in ("threshold", "graded"):
+        raise ValueError(f"unknown rule shape {shape!r}")
+    bad = int((~np.isfinite(np.asarray(values, dtype=np.float64))).sum())
+    if bad:
+        raise ValueError(f"{bad} of {np.size(values)} values are not finite: they cannot be ranked")
+    r = average_ranks(values)
+    n = len(r)
+    twice = np.rint(2.0 * r).astype(np.int64)      # 2 r is an integer: no rounding below
+    if shape == "graded":
+        return np.zeros(n) if n < 2 else (twice - n - 1) / float(n - 1)
+    pos = 3 * (twice - 1)                          # 6 (r - 0.5), against 6 n / 3 and 6 n 2 / 3
+    return np.where(pos > 4 * n, 1.0, np.where(pos < 2 * n, -1.0, 0.0))
+
+
+def principal_coordinate(centroids: np.ndarray) -> np.ndarray:
+    """feature_rules.principal_coordinate (0386acf): coordinate on the first principal axis of the given
+    centroids (centred); the axis's largest component is made positive."""
+    c = np.asarray(centroids, dtype=np.float64)
+    if not np.isfinite(c).all():
+        raise ValueError(f"{int((~np.isfinite(c)).any(axis=-1).sum())} of {len(c)} centroids are not finite")
+    c = c - c.mean(axis=0, keepdims=True)
+    if len(c) < 2:
+        return np.zeros(len(c))
+    _, _, vt = np.linalg.svd(c, full_matrices=False)
+    axis = vt[0]
+    if axis[int(np.argmax(np.abs(axis)))] < 0:
+        axis = -axis
+    return c @ axis
+
+
+def rank_rule(values, level: str) -> np.ndarray:
+    """tau in [-1, 1] of each lesion from its scalar, among the lesions given (one trial's enrolled lesions).
+    S0 = feature_rules' threshold, S4 = its graded shape; S1 to S3: q = (r - 0.5) / n, s_hi = g(q - 2/3),
+    s_lo = g(1/3 - q), g logistic with the 10-90 % widths of RANK_WIDTH, tau = s_hi - s_lo."""
+    if level == "S0":
+        return rule_effect(values, "threshold")
+    if level == "S4":
+        return rule_effect(values, "graded")
+    if level not in RANK_WIDTH:
+        raise ValueError(f"unknown sharpness level {level!r}")
+    r = average_ranks(values)
+    q = (r - 0.5) / len(r)
+    w = logistic_scale(RANK_WIDTH[level])
+    return _sigmoid((q - 2.0 / 3.0) / w) - _sigmoid((1.0 / 3.0 - q) / w)
+
+
+def rank_truth(scalar_enrolled, level: str):
+    """(tau, p1, p0) for structures V and P: P(Y=1 | arm 1) = 0.5 + tau/2, P(Y=1 | arm 0) = 0.5 - tau/2."""
+    tau = rank_rule(scalar_enrolled, level)
+    return tau, 0.5 + tau / 2.0, 0.5 - tau / 2.0
+
+
+# --------------------------------------------------------------------------- cells
+@dataclass(frozen=True)
+class Cell:
+    structure: str            # H, V, P, N
+    level: Optional[str]      # S0..S4 (None for N)
+    t: Optional[float]        # threshold of H (None otherwise)
+    outcome: str              # bin, cont
+
+    @property
+    def name(self) -> str:
+        if self.structure == "N":
+            return f"N-{self.outcome}"
+        if self.structure == "H":
+            return f"H-{self.level}-T{int(round(self.t * 100))}-{self.outcome}"
+        return f"{self.structure}-{self.level}-{self.outcome}"
+
+    @property
+    def truth_key(self) -> str:
+        """The truth (and so rungs a and e) does not depend on the outcome type (section 2.2)."""
+        return self.name.rsplit("-", 1)[0]
+
+    @property
+    def in_prior(self) -> bool:
+        """The Neuro-CausalPFN is inside its prior only at H, S0, binary (section 4)."""
+        return self.structure == "H" and self.level == "S0" and self.outcome == "bin"
+
+
+def _h(level, tkey, o="bin"):
+    return Cell("H", level, THRESHOLDS[tkey], o)
+
+
+# Protocol section 8, the 16 cells in the order given there.
+CELLS16 = (
+    _h("S0", "T5"),                                                            # 1. anchor
+    _h("S1", "T5"), _h("S2", "T5"), _h("S3", "T5"), _h("S4", "T5"),            # 2. P1-P4, P6, P12
+    Cell("N", None, None, "bin"),                                              # 3. P9
+    _h("S0", "T3"), _h("S4", "T3"), _h("S0", "T8"), _h("S4", "T8"),            # 4. P5
+    _h("S0", "T5", "cont"), _h("S4", "T5", "cont"),                            # 5. P7
+    Cell("V", "S0", None, "bin"), Cell("V", "S4", None, "bin"),                # 6. P11
+    Cell("P", "S0", None, "bin"), Cell("P", "S4", None, "bin"),
+)
+CELL_BY_NAME = {c.name: c for c in CELLS16}
+ANCHOR = CELLS16[0]
+
+
+def cells_from_names(names) -> Tuple[Cell, ...]:
+    """Only the 16 cells of section 8 can be run with this code; anything else is refused."""
+    out = []
+    for n in names:
+        if n not in CELL_BY_NAME:
+            raise ValueError(f"{n!r} is not one of the 16 cells of protocol section 8: {sorted(CELL_BY_NAME)}")
+        out.append(CELL_BY_NAME[n])
+    return tuple(out)
+
+
+def truth(cell: Cell, cov_a, cov_b, vol_a, vol_b, scalar=None):
+    """(tau, p1, p0) over the trial's enrolled lesions (rows in the same order as the inputs). ``scalar``: lesion
+    volume (V) or principal coordinate (P) of the same lesions; the ranks are cut among them."""
+    if cell.structure == "H":
+        return two_halves(cov_a, cov_b, vol_a, vol_b, cell.t, cell.level)
+    if cell.structure in ("V", "P"):
+        if scalar is None:
+            raise ValueError(f"{cell.name} needs the lesions' {'volume' if cell.structure == 'V' else 'coordinate'}")
+        return rank_truth(scalar, cell.level)
+    n = len(np.atleast_1d(cov_a))
+    return np.zeros(n), np.full(n, 0.5), np.full(n, 0.5)
+
+
+def true_quantities(cell: Cell, cov_a, cov_b, scalar=None) -> Optional[np.ndarray]:
+    """The inputs of rungs a and b (section 4): c_A, c_B (H); the volume (V); the coordinate (P); none for N."""
+    if cell.structure == "H":
+        return np.column_stack([np.asarray(cov_a, float), np.asarray(cov_b, float)])
+    if cell.structure in ("V", "P"):
+        return np.asarray(scalar, float).reshape(-1, 1)
+    return None
+
+
+# --------------------------------------------------------------------------- common random numbers
+def _stream(seed: int, replicate: int, split: str, network: int) -> np.random.Generator:
+    """One generator per (seed, replicate, split, network): the same for every cell, level and estimator;
+    independent across trials, so the 16 deficits stay separate units of the paired intervals."""
+    tag = int(hashlib.sha256(f"grid19|{split}|{network}".encode()).hexdigest()[:8], 16)
+    return np.random.default_rng(np.random.SeedSequence([int(seed), int(replicate), tag]))
+
+
+def _open_uniform(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Uniforms strictly inside (0, 1), so Phi^-1 is finite."""
+    return (rng.integers(0, 2 ** 53, size=n, dtype=np.int64).astype(np.float64) + 0.5) / float(2 ** 53)
+
+
+def crn_draws(seed: int, replicate: int, split: str, network: int, n_images: int) -> Dict[str, np.ndarray]:
+    """Per listed image: the allocation uniform and one outcome uniform per arm. Index by listing position."""
+    rng = _stream(seed, replicate, split, network)
+    return {"u_alloc": _open_uniform(rng, n_images), "u1": _open_uniform(rng, n_images),
+            "u0": _open_uniform(rng, n_images)}
+
+
+def allocate(draws: Dict[str, np.ndarray], idx) -> np.ndarray:
+    """1:1 at random (BIAS 0): W = 1[u_alloc < 0.5], a fair coin per patient as GilesTrial at BIAS 0."""
+    return (draws["u_alloc"][np.asarray(idx)] < 0.5).astype(np.int64)
+
+
+def outcomes(draws: Dict[str, np.ndarray], idx, W, p1, p0, outcome: str) -> np.ndarray:
+    """Y for the rows ``idx`` (listing positions) under arm W, from the arm's own uniform."""
+    idx = np.asarray(idx)
+    W = np.asarray(W)
+    u = np.where(W == 1, draws["u1"][idx], draws["u0"][idx])
+    p = np.where(W == 1, np.asarray(p1, float), np.asarray(p0, float))
+    if outcome == "bin":
+        return (u < p).astype(np.float64)
+    if outcome == "cont":
+        from scipy.special import ndtri
+        return p + SIGMA_CONT * ndtri(u)
+    raise ValueError(f"unknown outcome type {outcome!r}")
