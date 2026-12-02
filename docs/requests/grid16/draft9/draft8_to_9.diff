@@ -1,0 +1,57 @@
+--- draft8/grid_measures.py
++++ draft9/grid_measures.py
+@@ -258,12 +258,28 @@
+ ANCHOR_EXPECTED = {"M-a": 0.0096, "M-e": 0.2413, "M-f1": 0.2693, "M-f2": 0.2788}   # run 1, a1_ladder.csv
+ 
+ 
+-def anchor_gate(pooled_pehe: Dict[str, float], expected=ANCHOR_EXPECTED, decimals=4):
+-    """(passed, rows): each pooled PEHE of the anchor cell rounded to four decimals must equal run 1's."""
++# Draft 9 (2 Dec 2026): Cesar, board rev 299: "Grid anchor: met for the mechanism. Write M-a's gap
++# (0.009544 against 0.009646) beside it ... step 0's outputs stand." Rev 311 measured M-a's spread across
++# device and dtype at 0.0001 to 0.0003 pooled. So M-a alone passes within 0.0003 of run 1's unrounded
++# 0.009646; M-e, M-f1 and M-f2 still must equal run 1 to four decimals. The record names the decision.
++ANCHOR_ACCEPTED = {"M-a": dict(run1=0.009646, tol=0.0003, by="Cesar, board rev 299; spread rev 311")}
++
++
++def anchor_gate(pooled_pehe: Dict[str, float], expected=ANCHOR_EXPECTED, decimals=4, accepted=ANCHOR_ACCEPTED):
++    """(passed, rows): each pooled PEHE of the anchor cell rounded to four decimals must equal run 1's,
++    except an estimator in ``accepted``, which must lie within its tolerance of run 1's unrounded value."""
+     rows, ok = [], True
+     for k, v in expected.items():
+         got = pooled_pehe.get(k, np.nan)
+-        same = bool(np.isfinite(got) and round(float(got), decimals) == round(v, decimals))
+-        ok &= same
+-        rows.append(dict(estimator=k, expected=v, got=None if not np.isfinite(got) else round(float(got), 6), equal=same))
++        fin = bool(np.isfinite(got))
++        same = fin and round(float(got), decimals) == round(v, decimals)
++        row = dict(estimator=k, expected=v, got=round(float(got), 6) if fin else None, equal=bool(same))
++        if k in accepted and fin and not same:
++            a = accepted[k]
++            within = abs(float(got) - a["run1"]) <= a["tol"] + 1e-12
++            row.update(accepted_within=a["tol"], run1_unrounded=a["run1"], gap=round(float(got) - a["run1"], 6),
++                       accepted_by=a["by"], passed_by_decision=bool(within))
++            same = within
++        ok &= bool(same)
++        rows.append(row)
+     return ok, rows
+--- draft8/test_grid_measures.py
++++ draft9/test_grid_measures.py
+@@ -151,6 +151,18 @@
+     assert not gm.anchor_gate({"M-a": 0.0096})[0]
+ 
+ 
++def test_anchor_gate_accepts_m_a_within_the_decided_spread():
++    # draft 8's step 0 on siena (30 Nov): M-a 0.009544, the other three equal to run 1
++    ok, rows = gm.anchor_gate({"M-a": 0.009544, "M-e": 0.24131, "M-f1": 0.26934, "M-f2": 0.27876})
++    assert ok and rows[0]["passed_by_decision"] and rows[0]["gap"] == -0.000102
++    assert "rev 299" in rows[0]["accepted_by"]
++    assert not gm.anchor_gate({"M-a": 0.00930, "M-e": 0.24131, "M-f1": 0.26934, "M-f2": 0.27876})[0]
++    # the tolerance is for M-a only
++    assert not gm.anchor_gate({"M-a": 0.009544, "M-e": 0.2414, "M-f1": 0.26934, "M-f2": 0.27876})[0]
++    # without the decision draft 8's rule holds
++    assert not gm.anchor_gate({"M-a": 0.009544, "M-e": 0.24131, "M-f1": 0.26934, "M-f2": 0.27876}, accepted={})[0]
++
++
+ def test_non_finite_estimates_are_refused():
+     with pytest.raises(ValueError):
+         gm.cell_row(np.zeros(3), np.array([0.0, np.nan, 0.0]))
