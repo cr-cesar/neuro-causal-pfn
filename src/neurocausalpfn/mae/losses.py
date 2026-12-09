@@ -18,3 +18,13 @@ def masked_lesion_bce(pred_logits: torch.Tensor, target: torch.Tensor,
     has_lesion = (target.sum(-1) > 0).float()
     weight = (1.0 + (lesion_weight - 1.0) * has_lesion) * mask
     return (bce * weight).sum() / (weight.sum() + 1e-8)
+
+
+def masked_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """The masked autoencoder's loss of He et al. (2022), used by Phase 1b's V9:
+    the squared error of each hidden patch (averaged over its voxels, as in
+    their code), averaged over the hidden patches only. ``pred`` is the
+    decoder's raw output (no sigmoid), ``target`` the patch values, ``mask``
+    [B, N] with 1 for hidden patches. No lesion weighting."""
+    per_patch = ((pred.float() - target.float()) ** 2).mean(-1)          # [B, N]
+    return (per_patch * mask).sum() / mask.sum().clamp_min(1.0)
