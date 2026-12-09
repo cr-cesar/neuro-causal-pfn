@@ -294,6 +294,10 @@ def main():
     ap.add_argument("--groups", default=None,
                     help="CSV (filename, group, rank) for group-aware folds: only rank-0 "
                          "images are tested, later acquisitions train")
+    ap.add_argument("--fold-table", default=None,
+                    help="CSV (filename, group, rank, fold): use the folds stored in the "
+                         "table's fold column (-1 = never tested) instead of recomputing "
+                         "them; excludes --groups")
     ap.add_argument("--group-mode", default="giles", choices=["giles", "strict"],
                     help="giles = repeats train in every fold (paper protocol); "
                          "strict = a group never straddles the split")
@@ -366,7 +370,15 @@ def main():
             d, len(files))
 
     folds = None
-    if args.groups:
+    if args.groups and args.fold_table:
+        sys.exit("--groups and --fold-table are exclusive: the table already fixes the folds")
+    if args.fold_table:
+        table = gr.load_fold_table(args.fold_table)
+        folds = gr.table_folds(files, table, n_folds=args.folds)
+        n_te = sum(len(te) for _, te in folds)
+        print(f"folds read from the fold table: {n_te} tested images, "
+              f"{len(files) - n_te} never tested")
+    elif args.groups:
         table = gr.load_group_table(args.groups)
         folds = gr.group_folds(files, table, n_folds=args.folds, mode=args.group_mode)
         n_te = sum(len(te) for _, te in folds)
