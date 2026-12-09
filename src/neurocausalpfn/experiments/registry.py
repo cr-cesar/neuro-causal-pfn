@@ -386,6 +386,33 @@ REGISTRY: List[Experiment] = [
               "file (id,nihss); trains only on the maps that have NIHSS.",
     ),
     Experiment(
+        eid="V7", arm="Phase1b", title="y-aware contrastive on NIHSS and age",
+        what_changes="objective: E1-bin's rebuild -> y-aware contrastive (Dufumier 2021) on "
+                     "standardised NIHSS and age; views = a patient's lesion mask and disconnectome",
+        baseline="V1 (E1-bin on all sites); registered twin V6 (amendment A2: V6b)",
+        variant="two E1-bin encoders (lesion, disconnectome; last feature map flattened, "
+                "50 outputs), a shared two-layer projection head, RBF kernel on the "
+                "standardised (NIHSS, age), tau 0.1; no augmentation; 32 epochs; "
+                "best-validation checkpoint; exports the disconnectome encoder's code.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "yaware", "label_columns": ["nihss", "age"], "zdim": 50,
+                "epochs": 32, "tau": 0.1, "sigma": 1.0, "rebuild": False},
+        notes="Design document of 8 Dec 2026, Sections 5.2, 8.3 and 9.1. Needs a label "
+              "file (id,nihss,age); trains only on the maps with both labels.",
+    ),
+    Experiment(
+        eid="V8", arm="Phase1b", title="V7 plus a rebuild of the disconnectome",
+        what_changes="V7 plus E1-bin's decoder from the disconnectome code, scored with "
+                     "E1-bin's reconstruction terms, weighted by the 1 : 1 rule",
+        baseline="V7",
+        variant="V7; L = L_yaware + w (MSE + BCE + soft Dice on the map cut at 0.5), w "
+                "set at initialisation so both terms start equal, then frozen.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "yaware", "label_columns": ["nihss", "age"], "zdim": 50,
+                "epochs": 32, "tau": 0.1, "sigma": 1.0, "rebuild": True},
+        notes="Design document of 8 Dec 2026, Sections 5.2, 8.2 (the 1 : 1 rule) and 8.3.",
+    ),
+    Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",
         what_changes="training curriculum (1-stage / 2-stage vs 3-stage)",
         baseline="3-stage curriculum",
