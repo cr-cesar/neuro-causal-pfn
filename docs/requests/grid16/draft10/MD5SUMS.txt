@@ -1,0 +1,13 @@
+aa982b52aaa13991dff7ca21387692c8 *bind_siena.py
+ec9ed76aa76491e42598f2d5b1376f7f *coverage_score_rule.py
+2af6ecde08f2122d4f0909a29ef57af9 *grid16_launch.sh
+1f52bdf9d367779d1818eefb149190db *grid33_launch.sh
+f5017102cebcb58a03490684d5267ca8 *grid_measures.py
+8201d1a88b50b4dde357abae7983d811 *grid_run.py
+90f1ed91f2d6bab52bec68162dfdc8b3 *rule_grid.py
+9140083837c31e71b6cd15c65d509749 *test_bind_siena.py
+ef7f399fae64cbd0e2a2f27f0d55814d *test_coverage_score_rule.py
+3767689ef335a61372555f4bef2f0887 *test_draft10.py
+42a57031c37c5a1b4c1ddf1e01cdcd49 *test_grid_measures.py
+dea0e153a120606ce2e976323224fb4e *test_grid_run.py
+c508fa3ce1f94de71a01efbf8246bb0f *test_rule_grid.py
