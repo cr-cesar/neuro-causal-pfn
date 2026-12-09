@@ -192,6 +192,11 @@ def build_runs(exp: Experiment, mode: str, context: Dict) -> List[RunSpec]:
                 "d_disco": scale_dim(mode, ctx_dims[1]), "audit": True}
         return [RunSpec(label=exp.eid, kind="fusion_vae", meta=meta)]
 
+    if exp.entry == "phase1b":
+        # Phase 1b runs that replace E1-bin's objective (package phase1b):
+        # the run kind and its settings are the experiment's params, as given
+        return [RunSpec(label=exp.eid, kind=p["kind"], meta=dict(p))]
+
     raise ValueError(f"unknown entry {exp.entry!r} for {exp.eid}")
 
 
