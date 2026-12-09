@@ -15,6 +15,17 @@ Switches (Phase 1b, F6; the defaults are Phase 1's E9c):
   never trained, and the run stops before training with an explanation. Set it
   to False to export the pooled tokens themselves (as the F2 re-read did).
 
+Phase 1b V9 switches (defaults unchanged, so Phase 1's E9c is unchanged):
+- ``model.block``: ``[1, 1, 1]`` hides patches independently, i.e. random
+  masking (He et al., 2022); Phase 1 hid contiguous 2x2x2 blocks;
+- ``train.loss``: "bce" (Phase 1's lesion-weighted BCE) or "mse" (the
+  squared error on hidden patches of He et al., ``mae.losses.masked_mse``);
+- ``train.keep``: "last" (Phase 1: the final epoch) or "best" (the epoch with
+  the lowest validation loss, the one checkpoint rule of Phase 1b; the
+  validation masks are then drawn from a fixed seed, the same every epoch, so
+  epochs are compared on the same hidden patches).
+Every epoch's train and validation loss is written to ``history_mae.json``.
+
 Every checkpoint carries the provenance of utils.provenance; the export path
 is checked by utils.trained_check.
 """
@@ -27,7 +38,7 @@ from torch.utils.data import DataLoader, Subset
 
 from ..data.nifti_dataset import LesionMaskDataset, PairedLesionDisconnectomeDataset
 from ..data.paths import disconnectome_root, lesion_root, set_tier
-from ..mae.losses import masked_lesion_bce
+from ..mae.losses import masked_lesion_bce, masked_mse
 from ..mae.model import HiEndMAE3D
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import checkpoint_provenance, run_provenance
@@ -85,12 +96,19 @@ def _split(n: int, val_frac: float, seed: int):
     return idx[n_val:], idx[:n_val]
 
 
-def _step(model, vol, lesion_weight, device, train, opt=None, scaler=None, amp=False) -> float:
+LOSSES = ("bce", "mse")
+
+
+def _step(model, vol, lesion_weight, device, train, opt=None, scaler=None, amp=False,
+          loss_name: str = "bce") -> float:
     vol = vol.to(device)
     with autocast_ctx(device, amp):
         pred, mask = model(vol)
         target = model.patchify(vol)
-        loss = masked_lesion_bce(pred, target, mask, lesion_weight)
+        if loss_name == "mse":
+            loss = masked_mse(pred, target, mask)
+        else:
+            loss = masked_lesion_bce(pred, target, mask, lesion_weight)
     if train:
         optim_step(loss, opt, scaler)
     return float(loss.detach())
@@ -127,6 +145,12 @@ def run_mae(cfg: Dict):
             "not use it), so exporting through it gives an untrained latent, as in Phase 1's "
             "E9c. Set model.latent_projection = False to export the pooled encoder tokens "
             "(model.pooling 'mean' or 'flatten').")
+    loss_name = str(cfg["train"].get("loss", "bce"))
+    keep = str(cfg["train"].get("keep", "last"))
+    if loss_name not in LOSSES:
+        raise ValueError(f"train.loss must be one of {LOSSES}, got {loss_name!r}")
+    if keep not in ("last", "best"):
+        raise ValueError(f"train.keep must be 'last' or 'best', got {keep!r}")
     set_seed(cfg["seed"])
     device = resolve_device(cfg)
     amp = use_amp(cfg, device)
@@ -137,6 +161,7 @@ def run_mae(cfg: Dict):
     tr_idx, va_idx = _split(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
     train_loader = make_loader(Subset(dataset, tr_idx), cfg["train"]["batch_size"], True, device, workers)
     val_loader = make_loader(Subset(dataset, va_idx), cfg["train"]["batch_size"], False, device, workers)
+    log.info("masking blocks %s, loss %s, checkpoint kept: %s epoch", list(m["block"]), loss_name, keep)
     log.info("Hi-End MAE (Arm D): %d images (%s, input %s), resolution %s, patch %d, grid %s, mask_ratio %.2f, "
              "readout %s%s, %d train / %d val",
              len(dataset), "synthetic" if dataset.synthetic else "real",
@@ -159,37 +184,67 @@ def run_mae(cfg: Dict):
     example = example_inputs(dataset, va_idx, positions=(0,), device=device)
     what = f"the MAE latent ({model.pooling} pooling)"
     os.makedirs(cfg["out_dir"], exist_ok=True)
+    # keep "last": mae.pt is the final epoch (Phase 1). keep "best": mae.pt is
+    # the lowest-validation epoch and mae_last.pt the final one.
     ckpt_path = os.path.join(cfg["out_dir"], "mae.pt")
-    best_val, history = float("inf"), []
+    last_path = ckpt_path if keep == "last" else os.path.join(cfg["out_dir"], "mae_last.pt")
+    lw = cfg["train"]["lesion_weight"]
+    best_val, best_epoch, history = float("inf"), None, []
     for epoch in range(epochs):
         model.train()
-        last = np.mean([_step(model, vol, cfg["train"]["lesion_weight"], device, True, opt, scaler, amp)
+        last = np.mean([_step(model, vol, lw, device, True, opt, scaler, amp, loss_name)
                         for vol in train_loader])
         if epoch == 0:
             check_export_reached(model, example, what)
         model.eval()
-        with torch.no_grad():
-            vt = [_step(model, vol, cfg["train"]["lesion_weight"], device, False, amp=amp) for vol in val_loader]
+        with torch.no_grad(), torch.random.fork_rng(devices=_cuda(device)):
+            if keep == "best":
+                torch.manual_seed(int(cfg["seed"]) + 4242)        # the same hidden patches every epoch
+            vt = [_step(model, vol, lw, device, False, amp=amp, loss_name=loss_name) for vol in val_loader]
         val = float(np.mean(vt)) if vt else float(last)
-        rec = {"train": float(last), "val": val}
+        rec = {"epoch": epoch + 1, "loss": loss_name, "train": float(last), "val": val}
         history.append(rec)
+        _write_history(cfg["out_dir"], history)
         log.info("epoch %d/%d  train=%.4f  val=%.4f", epoch + 1, cfg["train"]["epochs"], rec["train"], val)
         trained = tracker.trained(model)
-        torch.save({"epoch": epoch, "state_dict": model.state_dict(), "cfg": cfg, "zdim": m["zdim"],
-                    "input": cfg["data"].get("input", "lesion"), "in_channels": in_channels,
-                    "pooling": model.pooling, "latent_projection": model.latent_projection,
-                    "provenance": checkpoint_provenance(prov, epoch + 1),
-                    "trained_params": sorted(trained)}, ckpt_path)
-        best_val = min(best_val, val)
+        ckpt = {"epoch": epoch, "state_dict": model.state_dict(), "cfg": cfg, "zdim": m["zdim"],
+                "input": cfg["data"].get("input", "lesion"), "in_channels": in_channels,
+                "pooling": model.pooling, "latent_projection": model.latent_projection,
+                "loss": loss_name, "keep": keep, "val": val,
+                "provenance": checkpoint_provenance(prov, epoch + 1),
+                "trained_params": sorted(trained)}
+        torch.save(ckpt, last_path)
+        if val < best_val:
+            best_val, best_epoch = val, epoch
+            if keep == "best":
+                torch.save(dict(ckpt, best_val=val), ckpt_path)
     log.info("checkpoint at %s", ckpt_path)
 
-    trained = tracker.trained(model)
+    if keep == "best":
+        best = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(best["state_dict"])
+        trained = set(best["trained_params"])
+        model.checkpoint_provenance = best["provenance"]
+        log.info("kept the best epoch: %d (val %.4f)", best_epoch + 1, best_val)
+    else:
+        trained = tracker.trained(model)
+        model.checkpoint_provenance = checkpoint_provenance(prov, len(history))
     assert_export_trained(model, example, trained, what)
     model.trained_parameter_names = frozenset(trained)
-    model.checkpoint_provenance = checkpoint_provenance(prov, len(history))
     if cfg.get("export"):
         _export(model, dataset, cfg, device)
     return model, history
+
+
+def _cuda(device):
+    return [torch.cuda.current_device()] if str(device).startswith("cuda") and torch.cuda.is_available() else []
+
+
+def _write_history(out_dir, history):
+    import json
+
+    with open(os.path.join(out_dir, "history_mae.json"), "w") as f:
+        json.dump(history, f, indent=1)
 
 
 def _grid_str(in_shape, patch):

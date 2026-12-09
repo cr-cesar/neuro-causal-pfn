@@ -413,6 +413,22 @@ REGISTRY: List[Experiment] = [
         notes="Design document of 8 Dec 2026, Sections 5.2, 8.2 (the 1 : 1 rule) and 8.3.",
     ),
     Experiment(
+        eid="V9", arm="Phase1b", title="Masked autoencoder on the disconnectome, as He et al. (2022)",
+        what_changes="E9c -> disconnectome input, random 75 % masking, squared error on hidden "
+                     "patches, 32 epochs, best-validation checkpoint, a position-keeping readout",
+        baseline="E9c (lesion masks, 2x2x2 block masking, lesion-weighted BCE, untrained readout)",
+        variant="Phase 1's masked-autoencoder network on the disconnectome; patches hidden "
+                "independently at random (75 %); L = mean over hidden patches of the squared "
+                "error; readout: the 252 patch codes laid side by side, reduced by principal "
+                "components fitted on each fold's training side (50 components).",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "mae_pca", "input": "disconnectome", "mask_ratio": 0.75,
+                "block": [1, 1, 1], "loss": "mse", "epochs": 32, "keep": "best",
+                "pooling": "flatten", "latent_projection": False, "pca_components": 50},
+        notes="Design document of 8 Dec 2026, Sections 5.3 and 8.3. Tests 'a masked "
+              "autoencoder at our budget', not the published 800-epoch one.",
+    ),
+    Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",
         what_changes="training curriculum (1-stage / 2-stage vs 3-stage)",
         baseline="3-stage curriculum",
