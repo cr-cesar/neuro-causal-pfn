@@ -11,6 +11,9 @@ Every encoder trainer now stores, in each checkpoint it writes:
   changed files and an md5 of ``git diff HEAD`` when dirty, the seed, the
   epochs planned and the epochs completed by the saved state, and the path and
   md5 of every label, environment or clinical file the config names;
+- ``held_out`` (only when the config names it): the images the caller kept
+  out of this encoder's training set and the rule that chose them (amendment
+  A5: validation pseudo-fold k left out of fold k's encoder);
 - ``cfg``: the full config, as before.
 
 Nothing here reads images or patient data; the md5 of a label file identifies
@@ -106,6 +109,11 @@ def run_provenance(cfg: Dict, epochs_planned: int, resumed_from: Optional[Dict] 
     })
     if resumed_from:
         prov["resumed_from"] = dict(resumed_from)
+    if cfg.get("held_out") is not None:
+        # amendment A5 (Phase 1b): the images the caller removed from this
+        # encoder's training set (validation pseudo-fold k for fold k), kept
+        # next to the commit and the epochs
+        prov["held_out"] = dict(cfg["held_out"])
     return prov
 
 
