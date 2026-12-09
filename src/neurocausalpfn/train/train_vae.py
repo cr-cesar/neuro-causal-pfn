@@ -221,6 +221,15 @@ def run_vae(cfg: Dict):
         w_bce = float(cfg["vae"].get("w_bce", 1.0))
         w_dice = float(cfg["vae"].get("w_dice", 1.0))
         loss_fn = functools.partial(loss_fn, w_bce=w_bce, w_dice=w_dice)
+    w_contour = float(cfg["vae"].get("disco_contour", 0.0) or 0.0)
+    if w_contour > 0:
+        # E13a (E1-bin): E1's MSE plus BCE + soft Dice on the map binarised at
+        # 0.5, the map the trials count coverage on. Default 0: E1 unchanged.
+        if representation != "disconnectome":
+            raise ValueError("disco_contour applies to the disconnectome VAE only")
+        import functools
+        from ..vae.losses import vae_loss_mse_contour
+        loss_fn = functools.partial(vae_loss_mse_contour, w_contour=w_contour)
     n_clinical = dataset.clinical_dim() if use_daft else 0
 
     train_idx, val_idx = _split_indices(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
@@ -276,14 +285,23 @@ def run_vae(cfg: Dict):
                     use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
                     scaler=scaler, amp=amp)
         tr["val_total"] = va["total"]
+        tr["val"] = dict(va)             # every validation term, per epoch
         if use_ard:
             # closed-form prior update from this epoch's encoded second moments
             model.ard_prior_var.copy_(ard_update_prior_var(ard_accum["sumsq"], ard_accum["n"]))
             active = int((ard_accum["kl_sum"] / max(ard_accum["n"], 1) > 0.01).sum())
             tr["active_dims"] = active
         history.append(tr)
+        # per-epoch log of every loss term (train and validation), rewritten
+        # each epoch so an interrupted run keeps what it has done
+        import json
+        with open(os.path.join(cfg["out_dir"], f"history_{representation}.json"), "w") as fh:
+            json.dump([dict(h, epoch=start_epoch + i + 1) for i, h in enumerate(history)], fh)
         msg = "epoch %d/%d  beta=%.2f  rec=%.4f  kl=%.3f  train=%.4f  val=%.4f"
         args_ = [epoch + 1, epochs, tr["beta"], tr["rec"], tr["kl"], tr["total"], va["total"]]
+        if "contour" in tr:
+            msg += "  mse=%.6f  contour=%.4f"
+            args_ += [tr["mse"], tr["contour"]]
         if use_ard:
             msg += "  active_dims=%d/%d"
             args_ += [tr["active_dims"], zdim]
@@ -300,7 +318,11 @@ def run_vae(cfg: Dict):
                 "provenance": checkpoint_provenance(prov, epoch + 1),
                 "trained_params": sorted(tracker.trained(model))}
         torch.save(ckpt, last_path)
-        if va["total"] < best_val:
+        # select_after_warmup (E13a): the validation total includes beta * KL, so
+        # while beta ramps up the early epochs look better than they are; with it
+        # set, only epochs at full beta can become the best checkpoint
+        warm = not cfg["vae"].get("select_after_warmup", False) or epoch + 1 >= warmup_epochs
+        if warm and va["total"] < best_val:
             best_val = va["total"]
             ckpt["best_val"] = best_val
             torch.save(ckpt, best_path)
