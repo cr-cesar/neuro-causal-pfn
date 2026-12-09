@@ -93,8 +93,13 @@ class DMVAE3D(nn.Module):
                  "total": float(loss.detach())}
         return loss, parts
 
+    def export_latent(self, lesion, disco):
+        """The exported code with gradients kept, so the export path can be
+        checked (utils.trained_check). ``encode_z`` is the no-grad export."""
+        (mu_s, _), (mu_pl, _), (mu_pd, _) = self.encode(lesion, disco)
+        return torch.cat([mu_s, mu_pl, mu_pd], dim=1)
+
     @torch.no_grad()
     def encode_z(self, lesion, disco):
         """Concatenated means [shared, private_lesion, private_disco]."""
-        (mu_s, _), (mu_pl, _), (mu_pd, _) = self.encode(lesion, disco)
-        return torch.cat([mu_s, mu_pl, mu_pd], dim=1)
+        return self.export_latent(lesion, disco)

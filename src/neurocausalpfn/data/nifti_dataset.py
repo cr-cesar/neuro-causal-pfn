@@ -23,6 +23,9 @@ from .clinical import (CLINICAL_DIM, CLINICAL_DIM_EXTENDED, build_clinical_vecto
                        build_clinical_vector_extended, load_clinical_table,
                        load_outcome_table, parse_lesion_filename, synthesize_clinical)
 from .transforms import binarize, pad_or_crop
+from ..utils.logging_utils import get_logger
+
+log = get_logger()
 
 
 def _soft_field(in_shape: Tuple[int, int, int], seed: int) -> np.ndarray:
@@ -73,15 +76,87 @@ def _clinical_rows(paths, clinical_csv: Optional[str]) -> np.ndarray:
     return np.stack(rows, axis=0)
 
 
+class MissingLabelError(ValueError):
+    """An objective needs a label (or environment) for every image and the
+    config does not provide it. Phase 1 drew random values here instead."""
+
+
 def _target_rows(ids, outcome_csv: Optional[str], n: int, synthetic: bool, seed: int) -> np.ndarray:
-    """Binary outcome vector for the PNS auxiliary loss (Arm B). With an outcome
-    CSV and real data it is read by id; otherwise a seeded synthetic binary label
-    is used so the path runs in the prototype."""
-    if outcome_csv and not synthetic and ids is not None:
-        table = load_outcome_table(outcome_csv)
-        return np.array([float(table.get(str(i).strip(), 0.0)) for i in ids], dtype=np.float32)
-    rng = np.random.default_rng(seed + 999)
-    return rng.integers(0, 2, n).astype(np.float32)
+    """Label vector for the objectives that need one (the PNS term of E5b, the
+    supervised-contrastive term of E9a/E9b), read by image id from
+    ``outcome_csv`` (columns ``id`` and ``outcome``).
+
+    Real images need a label for every image: a missing file, a file without
+    an ``outcome`` column, or images without a row raise ``MissingLabelError``.
+    (Until Phase 1b this silently drew a random 0/1 label per image when no
+    file was given, and filled missing ids with 0.) Only the synthetic
+    prototype, whose images are themselves made up, keeps a seeded synthetic
+    label, and it says so in the log."""
+    if synthetic:
+        log.warning("synthetic images: the label is a seeded random 0/1 per image "
+                    "(prototype only; real images require outcome_csv)")
+        rng = np.random.default_rng(seed + 999)
+        return rng.integers(0, 2, n).astype(np.float32)
+    if not outcome_csv:
+        raise MissingLabelError(
+            "this objective needs a label for every image and no label file was given "
+            "(cfg['outcome_csv'] is empty). Phase 1 drew a random label here; that "
+            "fallback is removed. Pass a CSV with columns id,outcome.")
+    if not os.path.isfile(outcome_csv):
+        raise MissingLabelError(f"label file not found: {outcome_csv}")
+    table = load_outcome_table(outcome_csv)
+    if not table:
+        raise MissingLabelError(f"no usable 'outcome' values in {outcome_csv} "
+                                "(the file needs columns id and outcome)")
+    keys = [str(i).strip() for i in ids]
+    missing = sum(1 for k in keys if k not in table)
+    if missing:
+        raise MissingLabelError(
+            f"{missing} of {len(keys)} images have no label in {outcome_csv}; every "
+            "training image needs one (restrict the image folder or complete the file)")
+    return np.array([float(table[k]) for k in keys], dtype=np.float32)
+
+
+def environment_indices(ids, env_csv: Optional[str], n_regimes: int, synthetic: bool,
+                        seed: int):
+    """Environment index per image for the multi-environment prior (E10b), read
+    by image id from ``env_csv`` (columns ``id`` and ``env``). Returns
+    ``(indices, levels)``: the environment values are sorted as text over the
+    whole file, so an environment keeps the same index in every fold.
+
+    Real images need an environment for every image: a missing file, a file
+    without an ``env`` column, images without a row, or more environments than
+    ``n_regimes`` raise. (Until Phase 1b E10b drew a random index out of
+    ``n_regimes`` per image, unrelated to the image.) The synthetic prototype
+    keeps its seeded random index, and says so in the log."""
+    if synthetic:
+        log.warning("synthetic images: the environment is a seeded random index per image "
+                    "(prototype only; real images require env_csv)")
+        n = len(ids)
+        return np.random.default_rng(seed + 7).integers(0, n_regimes, n), None
+    if not env_csv:
+        raise MissingLabelError(
+            "the multi-environment prior needs an environment for every image and no "
+            "environment file was given (cfg['env_csv'] is empty). Phase 1 drew a random "
+            "environment here; that fallback is removed. Pass a CSV with columns id,env.")
+    if not os.path.isfile(env_csv):
+        raise MissingLabelError(f"environment file not found: {env_csv}")
+    from .clinical import load_environment_table
+
+    table = load_environment_table(env_csv)
+    if not table:
+        raise MissingLabelError(f"no usable 'env' values in {env_csv} "
+                                "(the file needs columns id and env)")
+    keys = [str(i).strip() for i in ids]
+    missing = sum(1 for k in keys if k not in table)
+    if missing:
+        raise MissingLabelError(f"{missing} of {len(keys)} images have no environment in {env_csv}")
+    levels = sorted(set(table.values()))
+    if len(levels) > n_regimes:
+        raise ValueError(f"{env_csv} holds {len(levels)} environments but the model has "
+                         f"n_regimes = {n_regimes}; raise n_regimes")
+    index = {v: k for k, v in enumerate(levels)}
+    return np.array([index[table[k]] for k in keys], dtype=np.int64), levels
 
 
 class LesionMaskDataset(Dataset):
@@ -102,9 +177,16 @@ class LesionMaskDataset(Dataset):
         self.n = n_synth if self.synthetic else len(self.paths)
         self._clinical = None
         self._target = None
+        if with_target:
+            self.target_vector()   # a missing label fails here, before any training
 
     def __len__(self) -> int:
         return self.n
+
+    def ids(self):
+        if self.synthetic:
+            return [f"synth{i:04d}" for i in range(self.n)]
+        return [parse_lesion_filename(p)["id"] for p in self.paths]
 
     def clinical_matrix(self) -> np.ndarray:
         if self._clinical is None:
@@ -174,6 +256,8 @@ class PairedLesionDisconnectomeDataset(Dataset):
             self.n = len(self.pairs)
         self._clinical = None
         self._target = None
+        if with_target:
+            self.target_vector()   # a missing label fails here, before any training
 
     def __len__(self) -> int:
         return self.n

@@ -12,6 +12,11 @@ import torch
 import torch.nn as nn
 
 
+# token pooling for the exported latent; the ViT here has no CLS token, so
+# "cls" is accepted as a name only to say so
+POOLINGS = ("mean", "flatten", "cls")
+
+
 def patchify(x: torch.Tensor, p: int) -> torch.Tensor:
     """[B, 1, D, H, W] -> [B, N, p^3] with N the number of patches."""
     b, c, d, h, w = x.shape
@@ -68,18 +73,35 @@ class HiEndMAE3D(nn.Module):
     def __init__(self, in_shape=(96, 112, 96), patch: int = 16, embed_dim: int = 384,
                  depth: int = 12, heads: int = 6, decoder_dim: int = 192,
                  decoder_depth: int = 8, decoder_heads: int = 6, zdim: int = 50,
-                 mask_ratio: float = 0.75, block=(2, 2, 2)):
+                 mask_ratio: float = 0.75, block=(2, 2, 2), in_channels: int = 1,
+                 pooling: str = "mean", latent_projection: bool = True):
         super().__init__()
+        if pooling not in POOLINGS:
+            raise ValueError(f"pooling must be one of {POOLINGS}, got {pooling!r}")
+        if pooling == "cls":
+            raise ValueError("HiEndMAE3D has no CLS token; use pooling 'mean' or 'flatten'")
+        if latent_projection and pooling != "mean":
+            raise ValueError("latent_projection applies to_latent (embed_dim -> zdim) to the "
+                             "mean token only; use latent_projection=False with pooling "
+                             f"{pooling!r}")
         self.in_shape = tuple(int(s) for s in in_shape)
+        self.in_channels = int(in_channels)
         self.patch = patch
         self.grid = _grid(self.in_shape, patch)
         self.n_patches = self.grid[0] * self.grid[1] * self.grid[2]
         self.mask_ratio = mask_ratio
         self.block = tuple(block)
-        self.patch_dim = patch ** 3
+        self.patch_dim = patch ** 3 * self.in_channels
         self.zdim = zdim
+        self.embed_dim = embed_dim
+        # export readout (no effect on training): token pooling, then the
+        # to_latent projection or not. The default (mean token, projection on)
+        # is Phase 1's E9c readout; to_latent is never called by forward(), so
+        # it is never trained and the trainers refuse to export through it.
+        self.pooling = pooling
+        self.latent_projection = bool(latent_projection)
 
-        self.patch_embed = nn.Conv3d(1, embed_dim, kernel_size=patch, stride=patch)
+        self.patch_embed = nn.Conv3d(self.in_channels, embed_dim, kernel_size=patch, stride=patch)
         self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches, embed_dim))
         self.enc_blocks = nn.ModuleList([_block_layer(embed_dim, heads) for _ in range(depth)])
         self.enc_norm = nn.LayerNorm(embed_dim)
@@ -125,12 +147,27 @@ class HiEndMAE3D(nn.Module):
         pred = self.decoder_pred(self.decoder_norm(x_))         # [B, N, patch_dim]
         return pred, mask
 
-    @torch.no_grad()
-    def encode_z(self, x):
-        """Deterministic latent for export: full volume, no masking, mean-pooled
-        encoder features projected to zdim."""
+    def latent_dim(self) -> int:
+        """Width of the exported latent under the current readout."""
+        if self.latent_projection:
+            return self.zdim
+        return self.embed_dim * (self.n_patches if self.pooling == "flatten" else 1)
+
+    def export_latent(self, x):
+        """The exported latent with gradients kept, so the export path can be
+        checked (utils.trained_check): full volume, no masking, encoder tokens
+        pooled by ``self.pooling`` ("mean": the mean token, embed_dim values;
+        "flatten": all tokens concatenated, n_patches * embed_dim values), then
+        ``to_latent`` when ``self.latent_projection`` is on."""
         h = self._embed(x) + self.pos_embed
         for blk in self.enc_blocks:
             h = blk(h)
         h = self.enc_norm(h)
-        return self.to_latent(h.mean(1))
+        pooled = h.mean(1) if self.pooling == "mean" else h.flatten(1)
+        return self.to_latent(pooled) if self.latent_projection else pooled
+
+    @torch.no_grad()
+    def encode_z(self, x):
+        """Deterministic latent for export (see export_latent). With the
+        default readout: mean-pooled encoder features projected to zdim."""
+        return self.export_latent(x)

@@ -33,12 +33,15 @@ def _mlp(d_in, d_out, hidden=64):
 class ConditionalHVAE(nn.Module):
     def __init__(self, in_shape=(96, 112, 96), channels=(16, 32, 64, 128, 256),
                  group_dims=(25, 25), pa_dim: int = 4, backbone: str = "cnn",
-                 use_ard: bool = False):
+                 use_ard: bool = False, in_channels: int = 1):
         super().__init__()
-        self.enc = build_encoder_backbone(backbone, 1, channels)
+        # in_channels: 1 for a single map (lesion or disconnectome), 2 for both
+        # stacked (lesion in channel 0, disconnectome in channel 1)
+        self.in_channels = int(in_channels)
+        self.enc = build_encoder_backbone(backbone, self.in_channels, channels)
         self.enc.eval()
         with torch.no_grad():
-            feat = self.enc(torch.zeros(1, 1, *in_shape))
+            feat = self.enc(torch.zeros(1, self.in_channels, *in_shape))
         self.enc.train()
         self.feat_shape = tuple(int(s) for s in feat.shape[1:])
         c = int(feat.shape[1])
@@ -56,7 +59,7 @@ class ConditionalHVAE(nn.Module):
         for g in self.groups:
             self.prior_mlps.append(_mlp(pa_dim + prev, 2 * g))
             prev += g
-        self.decoder = Decoder3D(1, channels, self.zdim, self.feat_shape, in_shape)
+        self.decoder = Decoder3D(self.in_channels, channels, self.zdim, self.feat_shape, in_shape)
         if use_ard:
             self.ard_log_scale = nn.Parameter(torch.zeros(self.zdim))
 
@@ -100,11 +103,16 @@ class ConditionalHVAE(nn.Module):
         z = torch.cat(zs, dim=1)
         return self.decoder(z), z, kl
 
+    def export_latent(self, x):
+        """The exported latent with gradients kept, so the export path can be
+        checked (utils.trained_check). ``encode_z`` is the no-grad export."""
+        mus_q, _ = self.encode_post(x)
+        return torch.cat(mus_q, dim=1)
+
     @torch.no_grad()
     def encode_z(self, x):
         """Deterministic latent for export: the concatenated posterior means."""
-        mus_q, _ = self.encode_post(x)
-        return torch.cat(mus_q, dim=1)
+        return self.export_latent(x)
 
     @torch.no_grad()
     def counterfactual(self, x, pa, pa_cf):

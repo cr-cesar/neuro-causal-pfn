@@ -85,7 +85,7 @@ def test_loss_only_on_masked_patches():
 
 
 # ---------------------------- training ------------------------------------- #
-def test_run_mae_e10b():
+def _mae_cfg():
     cfg = prototype_config()
     cfg["data"]["resolution"] = [24, 28, 24]
     cfg["data"]["n_synth"] = 8
@@ -97,6 +97,14 @@ def test_run_mae_e10b():
     cfg["train"]["epochs"] = 2
     cfg["train"]["batch_size"] = 4
     cfg["export"] = True
+    return cfg
+
+
+def test_run_mae_e10b():
+    # Phase 1b (F6): the Phase-1 readout went through to_latent, which training
+    # never reaches; the run now exports the pooled tokens themselves
+    cfg = _mae_cfg()
+    cfg["model"]["latent_projection"] = False
     with tempfile.TemporaryDirectory() as out:
         cfg["out_dir"] = out
         _, hist = run_mae(cfg)
@@ -104,4 +112,19 @@ def test_run_mae_e10b():
         ckpt = torch.load(os.path.join(out, "mae.pt"), map_location="cpu")
         assert ckpt["zdim"] == 8
         Z = np.load(os.path.join(out, "latents_mae.npz"))["Z"]
-        assert Z.shape == (8, 8)
+        assert Z.shape == (8, 64)                       # the mean token (embed_dim)
+
+
+def test_run_mae_refuses_the_untrained_projection():
+    from neurocausalpfn.utils.trained_check import UntrainedExportError
+
+    cfg = _mae_cfg()                                    # default readout: to_latent(mean token)
+    with tempfile.TemporaryDirectory() as out:
+        cfg["out_dir"] = out
+        try:
+            run_mae(cfg)
+        except UntrainedExportError as exc:
+            assert "to_latent" in str(exc)
+        else:
+            raise AssertionError("run_mae exported through the untrained to_latent")
+        assert not os.path.exists(os.path.join(out, "mae.pt"))   # stopped before training
