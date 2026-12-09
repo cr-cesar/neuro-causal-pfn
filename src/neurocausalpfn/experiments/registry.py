@@ -373,6 +373,19 @@ REGISTRY: List[Experiment] = [
               "trial label. Post hoc.",
     ),
     Experiment(
+        eid="V6", arm="Phase1b", title="P1: an encoder trained only to predict NIHSS",
+        what_changes="objective: E1-bin's rebuild -> squared error of a linear head on the standardised NIHSS",
+        baseline="V1 (E1-bin on all sites)",
+        variant="E1-bin's encoder (residual body, last feature map flattened, 50 outputs) "
+                "and a linear head g; loss (1/|S|) sum (y_i - g(f(x_i)))^2 over the "
+                "training maps S that have an NIHSS; disconnectome input; 32 epochs; "
+                "best-validation checkpoint; exports f(x).",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "predict", "label_columns": ["nihss"], "zdim": 50, "epochs": 32},
+        notes="Design document of 8 Dec 2026, Sections 5.5, 8.3 and 9.1. Needs a label "
+              "file (id,nihss); trains only on the maps that have NIHSS.",
+    ),
+    Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",
         what_changes="training curriculum (1-stage / 2-stage vs 3-stage)",
         baseline="3-stage curriculum",
