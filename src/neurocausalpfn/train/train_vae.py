@@ -18,6 +18,14 @@ time-to-scan to the age/sex vector.
 Includes a validation split to monitor reconstruction and pick the best
 checkpoint, saving of the last state to resume on the cluster, and an optional
 export of the frozen latents at the end.
+
+Phase 1b (F6): with use_pns the label is read by image id from ``outcome_csv``
+(columns id, outcome), and real images without it raise. In Phase 1 the
+per-fold E5b runs never set ``outcome_csv`` and the dataset silently drew a
+random 0/1 label per image. The input switch of this trainer is
+``representation`` (lesion, disconnectome, early_fusion = both). Every
+checkpoint (best and last) carries the provenance of utils.provenance; the
+export path is checked by utils.trained_check.
 """
 import os
 from typing import Dict
@@ -30,9 +38,12 @@ from ..causal.pns import soft_pns_value
 from ..data.nifti_dataset import LesionMaskDataset, PairedLesionDisconnectomeDataset
 from ..data.paths import disconnectome_root, lesion_root, set_tier
 from ..utils.logging_utils import get_logger
+from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
                              make_loader, optim_step, resolve_device, use_amp)
 from ..utils.seed import set_seed
+from ..utils.trained_check import (ParamChangeTracker, assert_export_trained,
+                                   check_export_reached, example_inputs)
 from ..vae.conv3d_vae import ConvVAE3D
 from ..vae.losses import (ard_update_prior_var, per_dim_kl, vae_loss,
                           vae_loss_mse, vae_loss_two_channel)
@@ -70,7 +81,7 @@ def full_config() -> Dict:
         "resume": None,               # path to a checkpoint to resume from
         "export": True,               # exports the frozen latents at the end
         "clinical_csv": None,         # optional CSV with NIHSS and time_to_scan by id
-        "outcome_csv": None,          # optional CSV with a binary outcome by id (Arm B / PNS)
+        "outcome_csv": None,          # id,outcome CSV (Arm B / PNS); required with use_pns on real images
         "data": {"root": lesion_root(), "lesion_root": lesion_root(),
                  "disconnectome_root": disconnectome_root(),
                  "resolution": [96, 112, 96], "n_synth": 0, "val_frac": 0.1},
@@ -226,15 +237,23 @@ def run_vae(cfg: Dict):
     opt = torch.optim.Adam(model.parameters(), lr=cfg["vae"]["lr"])
 
     start_epoch, best_val = 0, float("inf")
+    already_trained, resumed_from = (), None
     if cfg.get("resume") and os.path.exists(cfg["resume"]):
         ckpt = torch.load(cfg["resume"], map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])
         opt.load_state_dict(ckpt["opt"])
         start_epoch = ckpt.get("epoch", -1) + 1
         best_val = ckpt.get("best_val", float("inf"))
+        already_trained = ckpt.get("trained_params", ())
+        resumed_from = {"path": str(cfg["resume"]), "epochs_completed": start_epoch,
+                        "git_commit": (ckpt.get("provenance") or {}).get("git_commit")}
         log.info("resuming from %s at epoch %d", cfg["resume"], start_epoch)
 
     epochs = cfg["vae"]["epochs"]
+    prov = run_provenance(cfg, epochs, resumed_from=resumed_from)
+    tracker = ParamChangeTracker(model, already_trained=already_trained)
+    example = example_inputs(dataset, val_idx, positions=(0, 1) if use_daft else (0,), device=device)
+    what = f"the {representation} VAE latent (posterior mean)"
     warmup_epochs = max(1, int(cfg["vae"]["warmup_frac"] * epochs))
     os.makedirs(cfg["out_dir"], exist_ok=True)
     best_path = os.path.join(cfg["out_dir"], f"vae_{representation}.pt")
@@ -250,6 +269,8 @@ def run_vae(cfg: Dict):
                     prior_var=prior_var, ard_accum=ard_accum,
                     use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
                     scaler=scaler, amp=amp)
+        if epoch == start_epoch:
+            check_export_reached(model, example, what)
         va = _epoch(model, val_loader, loss_fn, beta, device, opt=None, use_daft=use_daft,
                     prior_var=prior_var, ard_accum=None,
                     use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
@@ -275,7 +296,9 @@ def run_vae(cfg: Dict):
                 "cfg": cfg, "best_val": best_val, "representation": representation,
                 "in_channels": in_channels, "n_clinical": n_clinical,
                 "use_daft": use_daft, "use_ard": use_ard, "backbone": backbone,
-                "use_pns": use_pns, "lambda_pns": lambda_pns, "pns_factors": pns_factors}
+                "use_pns": use_pns, "lambda_pns": lambda_pns, "pns_factors": pns_factors,
+                "provenance": checkpoint_provenance(prov, epoch + 1),
+                "trained_params": sorted(tracker.trained(model))}
         torch.save(ckpt, last_path)
         if va["total"] < best_val:
             best_val = va["total"]
@@ -284,6 +307,10 @@ def run_vae(cfg: Dict):
 
     log.info("best checkpoint at %s (val=%.4f)", best_path, best_val)
 
+    trained = tracker.trained(model)
+    assert_export_trained(model, example, trained, what)
+    model.trained_parameter_names = frozenset(trained)
+    model.checkpoint_provenance = checkpoint_provenance(prov, start_epoch + len(history))
     if cfg.get("export"):
         _export_latents(model, dataset, cfg, representation, use_daft, device)
 

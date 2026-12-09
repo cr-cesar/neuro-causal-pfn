@@ -117,9 +117,14 @@ class ConvVAE3D(nn.Module):
         logits = self.dec(z)
         return logits, mu, logvar, z
 
+    def export_latent(self, x: torch.Tensor, clinical: torch.Tensor = None) -> torch.Tensor:
+        """The exported code with gradients kept, so the export path can be
+        checked (utils.trained_check). ``encode_mean`` is the no-grad export."""
+        mu, _ = self.enc(x, clinical)
+        return mu
+
     @torch.no_grad()
     def encode_mean(self, x: torch.Tensor, clinical: torch.Tensor = None) -> torch.Tensor:
         """Deterministic code (the posterior mean), used when exporting. The
         clinical vector is only used when the encoder was built with DAFT."""
-        mu, _ = self.enc(x, clinical)
-        return mu
+        return self.export_latent(x, clinical)

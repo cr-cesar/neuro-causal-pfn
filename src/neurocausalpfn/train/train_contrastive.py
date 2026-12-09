@@ -7,6 +7,14 @@ augmentations). The fused projection feeds the supervised-contrastive term with
 the outcome as the label (E9a); the per-modality projections feed the
 intra-modal NT-Xent term; and, when enabled, the reconstruction term keeps the
 latent grounded in anatomy and prevents collapse to easy features (E9b).
+
+Phase 1b (F6): the SupCon label is read by image id from ``outcome_csv``
+(columns id, outcome), and real images without it raise. In Phase 1 the
+per-fold runs never set ``outcome_csv`` and the dataset silently drew a random
+0/1 label per image, so E9a/E9b separated a random partition. ``data.input``
+names the maps read; this encoder has one branch per map and takes "both"
+only. Every checkpoint carries the provenance of utils.provenance; the export
+path is checked by utils.trained_check.
 """
 import os
 from typing import Dict
@@ -21,9 +29,12 @@ from ..data.augmentations import augment_batch
 from ..data.nifti_dataset import PairedLesionDisconnectomeDataset
 from ..data.paths import disconnectome_root, lesion_root, set_tier
 from ..utils.logging_utils import get_logger
+from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
                              make_loader, optim_step, resolve_device, use_amp)
 from ..utils.seed import set_seed
+from ..utils.trained_check import (ParamChangeTracker, assert_export_trained,
+                                   check_export_reached, example_inputs)
 from ..vae.losses import bce_dice_loss, mse_recon_loss
 
 log = get_logger()
@@ -35,7 +46,7 @@ def prototype_config() -> Dict:
         "out_dir": "outputs/contrastive_prototype",
         "export": False,
         "outcome_csv": None,
-        "data": {"lesion_root": None, "disconnectome_root": None,
+        "data": {"lesion_root": None, "disconnectome_root": None, "input": "both",
                  "resolution": [24, 28, 24], "n_synth": 16, "val_frac": 0.25},
         "model": {"zdim": 16, "channels": [16, 32, 64, 128, 256], "backbone": "cnn",
                   "d_model": 64, "proj_dim": 64, "n_heads": 4, "recon": True},
@@ -50,9 +61,10 @@ def full_config() -> Dict:
         "seed": 0,
         "out_dir": "outputs/contrastive_full",
         "export": True,
-        "outcome_csv": None,            # binary outcome by id; SupCon supervision
+        "outcome_csv": None,            # id,outcome CSV; SupCon labels (required on real images)
+        # input: one branch per map, so "both" only
         "data": {"lesion_root": lesion_root(), "disconnectome_root": disconnectome_root(),
-                 "resolution": [96, 112, 96], "n_synth": 0, "val_frac": 0.1},
+                 "input": "both", "resolution": [96, 112, 96], "n_synth": 0, "val_frac": 0.1},
         "model": {"zdim": 50, "channels": [16, 32, 64, 128, 256], "backbone": "cnn",
                   "d_model": 128, "proj_dim": 128, "n_heads": 4, "recon": True},
         "train": {"batch_size": 16, "epochs": 100, "lr": 1e-4, "tau": 0.1,
@@ -103,6 +115,10 @@ def _step(model, les, dis, y, cfg, device, train, opt=None, scaler=None, amp=Fal
 
 
 def run_contrastive(cfg: Dict):
+    inp = cfg["data"].get("input", "both")
+    if inp != "both":
+        raise ValueError(f"the contrastive fusion encoder has one branch per map and reads both "
+                         f"the lesion and the disconnectome; data.input {inp!r} is not available")
     set_seed(cfg["seed"])
     device = resolve_device(cfg)
     amp = use_amp(cfg, device)
@@ -128,14 +144,21 @@ def run_contrastive(cfg: Dict):
                                      proj_dim=m["proj_dim"], n_heads=m["n_heads"], recon=m["recon"]).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=cfg["train"]["lr"])
 
+    epochs = cfg["train"]["epochs"]
+    prov = run_provenance(cfg, epochs)
+    tracker = ParamChangeTracker(model)
+    example = example_inputs(dataset, va_idx, positions=(0, 1), device=device)
+    what = "the contrastive representation Z"
     os.makedirs(cfg["out_dir"], exist_ok=True)
     best_path = os.path.join(cfg["out_dir"], "contrastive.pt")
     best_val, history = float("inf"), []
-    for epoch in range(cfg["train"]["epochs"]):
+    for epoch in range(epochs):
         model.train()
         last = {}
         for les, dis, y in train_loader:
             last = _step(model, les, dis, y, cfg, device, train=True, opt=opt, scaler=scaler, amp=amp)
+        if epoch == 0:
+            check_export_reached(model, example, what)
         model.eval()
         with torch.no_grad():
             vt = [_step(model, les, dis, y, cfg, device, train=False, amp=amp)["total"]
@@ -145,11 +168,18 @@ def run_contrastive(cfg: Dict):
         log.info("epoch %d/%d  supcon=%.4f  intra=%.4f  total=%.4f  val=%.4f",
                  epoch + 1, cfg["train"]["epochs"], last.get("supcon", float("nan")),
                  last.get("intra", float("nan")), last["total"], last["val_total"])
+        trained = tracker.trained(model)
         torch.save({"epoch": epoch, "state_dict": model.state_dict(), "cfg": cfg,
-                    "backbone": m["backbone"], "zdim": m["zdim"]}, best_path)
+                    "backbone": m["backbone"], "zdim": m["zdim"],
+                    "provenance": checkpoint_provenance(prov, epoch + 1),
+                    "trained_params": sorted(trained)}, best_path)
         best_val = min(best_val, last["val_total"])
     log.info("checkpoint at %s", best_path)
 
+    trained = tracker.trained(model)
+    assert_export_trained(model, example, trained, what)
+    model.trained_parameter_names = frozenset(trained)
+    model.checkpoint_provenance = checkpoint_provenance(prov, len(history))
     if cfg.get("export"):
         _export(model, dataset, cfg, device)
     return model, history

@@ -183,3 +183,26 @@ def load_outcome_table(csv_path: str, column: str = "outcome") -> Dict[str, floa
             except (ValueError, TypeError):
                 continue
     return table
+
+
+def load_environment_table(csv_path: str, column: str = "env") -> Dict[str, str]:
+    """Reads a CSV keyed by patient id with an environment column (default
+    'env': for example the site or the scanner), used by the multi-environment
+    prior of E10b. Returns dict id -> environment value as text; missing values
+    are dropped. An absent column gives an empty dict."""
+    import csv
+
+    table: Dict[str, str] = {}
+    with open(csv_path, newline="") as f:
+        reader = csv.DictReader(f)
+        cols = {c.lower(): c for c in (reader.fieldnames or [])}
+        id_col = cols.get("id", (reader.fieldnames or [None])[0])
+        env_col = cols.get(column.lower())
+        if env_col is None:
+            return table
+        for row in reader:
+            raw = row.get(env_col)
+            if raw is None or str(raw).strip().upper() in _MISSING:
+                continue
+            table[str(row.get(id_col, "")).strip()] = str(raw).strip()
+    return table

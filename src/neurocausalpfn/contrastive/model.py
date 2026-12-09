@@ -71,8 +71,13 @@ class ContrastiveFusionEncoder(nn.Module):
             out["recon_disco"] = self.dec_disco(z)
         return out
 
+    def export_latent(self, lesion: torch.Tensor, disco: torch.Tensor) -> torch.Tensor:
+        """Z with gradients kept, so the export path can be checked
+        (utils.trained_check). ``encode_z`` is the no-grad export."""
+        z, _, _ = self.encode(lesion, disco)
+        return z
+
     @torch.no_grad()
     def encode_z(self, lesion: torch.Tensor, disco: torch.Tensor) -> torch.Tensor:
         """Deterministic fused representation Z, for export and downstream use."""
-        z, _, _ = self.encode(lesion, disco)
-        return z
+        return self.export_latent(lesion, disco)

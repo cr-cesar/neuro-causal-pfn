@@ -5,6 +5,9 @@ volumes. The shared latent is fused across modalities by a product of experts;
 each modality is reconstructed from its [shared, private] pair (BCE plus soft
 Dice for the binary lesion, MSE for the continuous disconnectome). Beta warms up
 the KL, and lambda_priv scales the disentangling pressure on the private latents.
+
+Every checkpoint carries the provenance of utils.provenance (Phase 1b, F6); the
+export path is checked by utils.trained_check.
 """
 import os
 from typing import Dict
@@ -16,9 +19,12 @@ from torch.utils.data import DataLoader, Subset
 from ..data.nifti_dataset import PairedLesionDisconnectomeDataset
 from ..data.paths import disconnectome_root, lesion_root, set_tier
 from ..utils.logging_utils import get_logger
+from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
                              make_loader, optim_step, resolve_device, use_amp)
 from ..utils.seed import set_seed
+from ..utils.trained_check import (ParamChangeTracker, assert_export_trained,
+                                   check_export_reached, example_inputs)
 from ..vae.dmvae import DMVAE3D
 
 log = get_logger()
@@ -103,14 +109,21 @@ def run_dmvae(cfg: Dict):
                     private_dim=m["private_dim"], backbone=m["backbone"]).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=cfg["train"]["lr"])
 
+    epochs = cfg["train"]["epochs"]
+    prov = run_provenance(cfg, epochs)
+    tracker = ParamChangeTracker(model)
+    example = example_inputs(dataset, va_idx, positions=(0, 1), device=device)
+    what = "the DMVAE latent"
     os.makedirs(cfg["out_dir"], exist_ok=True)
     ckpt_path = os.path.join(cfg["out_dir"], "dmvae.pt")
     best_val, history = float("inf"), []
-    for epoch in range(cfg["train"]["epochs"]):
+    for epoch in range(epochs):
         beta = _beta(epoch, cfg["train"]["epochs"], cfg["train"]["beta_max"], cfg["train"]["warmup_frac"])
         lam = cfg["train"]["lambda_priv"]
         model.train()
         tr = [_step(model, les, dis, beta, lam, device, True, opt, scaler, amp) for les, dis in train_loader][-1]
+        if epoch == 0:
+            check_export_reached(model, example, what)
         model.eval()
         with torch.no_grad():
             vt = [_step(model, les, dis, beta, lam, device, False, amp=amp)["total"] for les, dis in val_loader]
@@ -119,11 +132,18 @@ def run_dmvae(cfg: Dict):
         log.info("epoch %d/%d  beta=%.2f  rec_l=%.4f  rec_d=%.4f  kl_s=%.3f  kl_priv=%.3f  total=%.4f  val=%.4f",
                  epoch + 1, cfg["train"]["epochs"], beta, tr["rec_l"], tr["rec_d"],
                  tr["kl_s"], tr["kl_priv"], tr["total"], tr["val"])
+        trained = tracker.trained(model)
         torch.save({"epoch": epoch, "state_dict": model.state_dict(), "cfg": cfg, "zdim": zdim,
-                    "shared_dim": m["shared_dim"], "private_dim": m["private_dim"]}, ckpt_path)
+                    "shared_dim": m["shared_dim"], "private_dim": m["private_dim"],
+                    "provenance": checkpoint_provenance(prov, epoch + 1),
+                    "trained_params": sorted(trained)}, ckpt_path)
         best_val = min(best_val, tr["val"])
     log.info("checkpoint at %s", ckpt_path)
 
+    trained = tracker.trained(model)
+    assert_export_trained(model, example, trained, what)
+    model.trained_parameter_names = frozenset(trained)
+    model.checkpoint_provenance = checkpoint_provenance(prov, len(history))
     if cfg.get("export"):
         _export(model, dataset, cfg, device)
     return model, history
