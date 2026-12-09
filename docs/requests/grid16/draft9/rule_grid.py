@@ -1,5 +1,12 @@
-"""Scenario grid of Brief 19, task 5: the rule module (protocol section 9, needs 2 and 3). DRAFT 1, written by the
+"""Scenario grid of Brief 19, task 5: the rule module (protocol section 9, needs 2, 3 and 4). DRAFT 1, written by the
 auditor on 24 Nov 2026 against `brief19/design/scenario_grid_protocol.md`. Not run on real data.
+
+DRAFT 10 (9 Dec 2026, job G1): the 49 cells of protocol section 2.3 are defined (CELLS49), of which the 33 not yet run
+(CELLS33) in the launch order of grid33_launch.sh; the coverage-score structure C reads coverage_score_rule.py, the
+one module that holds that rule (Cesar's condition, 9 Dec). Every function of draft 9 for H, V, P, N and the common
+random numbers is unchanged, text and behaviour (test_draft10.py checks the 16 cells against draft 9). The C cells are
+refused while RULE_C is None: the registration leaves the points of RULE_C_QUESTIONS open, and the code does not
+choose them.
 
 What it holds, for the 16 cells of protocol section 8 ("If the budget is cut to a third"):
 
@@ -25,9 +32,11 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
+
+import coverage_score_rule as csr
 
 LN9 = float(np.log(9.0))
 SHARPNESS = ("S0", "S1", "S2", "S3", "S4")
@@ -36,7 +45,8 @@ RANK_WIDTH = {"S1": 0.025, "S2": 0.10, "S3": 0.20}       # the same for the rank
 THRESHOLDS = {"T3": 0.03, "T5": 0.05, "T8": 0.08}
 ENROL_T = 0.05                                           # enrolment is fixed at 5 % in every cell (section 2.1)
 SIGMA_CONT = 0.25                                        # noise SD of the continuous outcome (section 2.2)
-STRUCTURES = ("H", "V", "P", "N")
+STRUCTURES = ("H", "V", "P", "N", "C")
+C_FORMS = ("graded", "discrete")                        # structure C: the two forms of section 2.2
 OUTCOMES = ("bin", "cont")
 SPLITS = ("receptor", "genetics")
 
@@ -207,40 +217,192 @@ CELLS16 = (
     Cell("V", "S0", None, "bin"), Cell("V", "S4", None, "bin"),                # 6. P11
     Cell("P", "S0", None, "bin"), Cell("P", "S4", None, "bin"),
 )
-CELL_BY_NAME = {c.name: c for c in CELLS16}
 ANCHOR = CELLS16[0]
 
 
+# Draft 10. Protocol section 2.3, the 49 cells in the order of its table: block 1 (H: S x T x O = 30), block 2 (V and
+# P: five levels binary = 10, S0 and S4 continuous = 4), block 3 (C: graded and discrete binary, graded continuous),
+# block 4 (the null, binary and continuous).
+def _c(form, o="bin"):
+    return Cell("C", form, None, o)
+
+
+CELLS49 = (
+    tuple(_h(lv, tk, o) for tk in ("T3", "T5", "T8") for lv in SHARPNESS for o in OUTCOMES)
+    + tuple(Cell(x, lv, None, "bin") for x in ("V", "P") for lv in SHARPNESS)
+    + tuple(Cell(x, lv, None, "cont") for x in ("V", "P") for lv in ("S0", "S4"))
+    + (_c("graded"), _c("discrete"), _c("graded", "cont"))
+    + (Cell("N", None, None, "bin"), Cell("N", None, None, "cont"))
+)
+CELL_BY_NAME = {c.name: c for c in CELLS49}
+# The 33 cells of job G1 in the launch order of grid33_launch.sh: within a rule the binary cell before the continuous
+# one (the outcome-free rows are fitted once per rule); then block 2, the null, and block 3 last (it waits for
+# RULE_C). The order changes no number: every cell has its own files and reads the same draws.
+CELLS33 = tuple(CELL_BY_NAME[n] for n in (
+    "H-S1-T5-cont", "H-S2-T5-cont", "H-S3-T5-cont",
+    "H-S1-T3-bin", "H-S1-T3-cont", "H-S2-T3-bin", "H-S2-T3-cont", "H-S3-T3-bin", "H-S3-T3-cont",
+    "H-S0-T3-cont", "H-S4-T3-cont",
+    "H-S1-T8-bin", "H-S1-T8-cont", "H-S2-T8-bin", "H-S2-T8-cont", "H-S3-T8-bin", "H-S3-T8-cont",
+    "H-S0-T8-cont", "H-S4-T8-cont",
+    "V-S1-bin", "V-S2-bin", "V-S3-bin", "P-S1-bin", "P-S2-bin", "P-S3-bin",
+    "V-S0-cont", "V-S4-cont", "P-S0-cont", "P-S4-cont",
+    "N-cont",
+    "C-graded-bin", "C-graded-cont", "C-discrete-bin",
+))
+
+
+# --------------------------------------------------------------------------- structure C: the grid's reading
+# The registration (protocol section 2.2, row C) fixes alpha, beta, the headroom, the two forms and the matching of the
+# scale to H-S0-T5 (coverage_score_rule.py). It leaves the points below open. Each is a field of RuleCSpec without a
+# default; RULE_C stays None until Cesar answers, and until then no C cell runs (cells_from_names refuses them).
+RULE_C_SETTLED = (
+    "alpha 0.25 and beta 0.30, the midpoints of the class's ranges (protocol 2.2, row C)",
+    "effect headroom on: c <= (1 - alpha) / beta = 2.5 (row C)",
+    "two arms: tau = c beta D (S_A - S_B); arm A is treatment 1, arm B treatment 0, as every grid trial (row C)",
+    "outcome probability per arm mu0 + c beta S D, as the class (row C, column 'Outcome probability')",
+    "gamma: it acts only on the class's allocation; the grid allocates 1:1 at random in every cell (protocol 2.1), "
+    "so 'gamma at its default' (a range, (0, 1)) enters nothing",
+    "binary and continuous outcomes, the common random numbers, the cells C-graded-bin, C-discrete-bin, "
+    "C-graded-cont (2.1, 2.2, 2.3)",
+)
+RULE_C_QUESTIONS = (
+    "Q1 (read): which coverages a trial's D, S_A and S_B read. The class reads D from one half and S_A from the "
+    "other half of one atlas split, each a Dirichlet-weighted sum over the 16 networks, and S_B from a second "
+    "weighting of the column D reads (intersynth_theory.py lines 97-99, 211-212, 264); weights are drawn per "
+    "process. A grid trial has one network and its two halves A (treatment 1) and B (treatment 0). Open: which "
+    "halves or networks, and fixed or drawn weights (with which seed).",
+    "Q2 (scale_pool): the pool of the 95th percentile that scales D, S_A and S_B (and of the discrete form's "
+    "quantile): the trial's enrolled rows (which include other stored folds' test images as context, coverage only), "
+    "the trial's enrolled validation images, or every listed image (4,119, UCLH test-fold images among them: under "
+    "the standing rule 'nothing on the UCLH test folds' this one may be excluded).",
+    "Q3 (target_scope, target_rows, discrete_scale, on_cap): what 'the root mean square of tau of cell H-S0-T5' is "
+    "and where it is matched. (i) Section 4 says M-0's PEHE is that quantity; aggregated as section 5 (root mean "
+    "square over a pseudo-fold's held-out validation images, mean over pseudo-folds, trials, splits) it gives one "
+    "scale c for all 32 trials ('pehe0'); other readings: per trial ('trial') or over the 32 trials' rows together "
+    "('pooled'), on the trial's rows or its validation images. (ii) The discrete form gets its own match or the "
+    "graded form's c. (iii) The registration holds a contradiction: with headroom on c <= 2.5, so |tau| <= 0.75 "
+    "D |S_A - S_B|, which cannot reach a step's root mean square near 1; which of the two holds ('cap': the cap, "
+    "the shortfall recorded; 'stop').",
+    "Q4 (disc_frac): 'that quantile set to the share of enrolled lesions with a half above 5 %'. (i) That share is 1 "
+    "by the enrolment rule (every enrolled lesion has a half above 5 %), so read literally the form is degenerate. "
+    "(ii) The direction: the class's disc_frac is the fraction susceptible, cut at the (1 - frac) quantile; a cut "
+    "AT the share's quantile is the opposite (at share 1, nearly everyone susceptible against no one). (iii) One "
+    "fraction for both arms, as the class (line 104), or one per arm (half A's share for S_A, half B's for S_B). "
+    "(iv) Over which lesions: one trial or the 32, enrolled rows or validation images.",
+    "Q5 (m_a_inputs): rung a's inputs ('the coverages D and S read'): the scores as the rule reads them (binarised "
+    "in the discrete form), the continuous scaled scores, or the raw coverages before scaling.",
+)
+
+
+@dataclass(frozen=True)
+class RuleCSpec:
+    """The grid's answers to RULE_C_QUESTIONS. No field has a default.
+
+    ``read(cov, vols, j1, j0)``: cov [n_rows, 64] every half of every network of both splits for the rows given (the
+    coverage cache's columns), vols [64], j1 and j0 the trial's half of treatment 1 and 0 -> (d_raw, sa_raw, sb_raw).
+    ``disc_frac(ctx)``: ctx = dict(cov [n_images, 64], vols, trials, i, rows (callable: trial -> boolean row mask),
+    is_val) -> (frac_A, frac_B), equal when one fraction serves both arms."""
+    name: str
+    read: Callable            # Q1
+    scale_pool: str           # Q2: "trial", "trial_validation" or "listing"
+    target_scope: str         # Q3 (i): "pehe0", "trial" or "pooled"
+    target_rows: str          # Q3 (i): "trial" or "trial_validation" ("pehe0" reads held-out validation images)
+    discrete_scale: str       # Q3 (ii): "own_match" or "graded_factor"
+    on_cap: str               # Q3 (iii): "cap" or "stop"
+    disc_frac: Callable       # Q4
+    m_a_inputs: str           # Q5: "as_read", "continuous" or "raw"
+
+    CHOICES = {"scale_pool": ("trial", "trial_validation", "listing"), "target_scope": ("pehe0", "trial", "pooled"),
+               "target_rows": ("trial", "trial_validation"), "discrete_scale": ("own_match", "graded_factor"),
+               "on_cap": ("cap", "stop"), "m_a_inputs": ("as_read", "continuous", "raw")}
+
+    def __post_init__(self):
+        for k, allowed in self.CHOICES.items():
+            if getattr(self, k) not in allowed:
+                raise ValueError(f"RuleCSpec.{k} = {getattr(self, k)!r}; one of {allowed}")
+        if self.target_scope == "pehe0" and self.target_rows != "trial_validation":
+            raise ValueError("target_scope 'pehe0' is read on held-out validation images: target_rows 'trial_validation'")
+        if not (callable(self.read) and callable(self.disc_frac)):
+            raise ValueError("RuleCSpec.read and RuleCSpec.disc_frac must be callables")
+
+    def record(self) -> Dict[str, str]:
+        """What the calibration record keeps of the spec: the choices and the md5 of the two callables' source, so a
+        changed reading under the same name is seen."""
+        import inspect
+        src = lambda f: hashlib.md5(inspect.getsource(f).encode()).hexdigest()
+        return {"name": self.name, **{k: getattr(self, k) for k in self.CHOICES},
+                "read_md5": src(self.read), "disc_frac_md5": src(self.disc_frac)}
+
+
+RULE_C: Optional[RuleCSpec] = None       # draft 10: open (RULE_C_QUESTIONS); filled only by a registered answer
+
+
+def rule_c_open() -> bool:
+    return RULE_C is None
+
+
 def cells_from_names(names) -> Tuple[Cell, ...]:
-    """Only the 16 cells of section 8 can be run with this code; anything else is refused."""
+    """Only the 49 cells of protocol section 2.3 can be run with this code (draft 9: the 16 of section 8); anything
+    else is refused. The C cells are refused while RULE_C is None."""
     out = []
     for n in names:
         if n not in CELL_BY_NAME:
-            raise ValueError(f"{n!r} is not one of the 16 cells of protocol section 8: {sorted(CELL_BY_NAME)}")
+            raise ValueError(f"{n!r} is not one of the 49 cells of protocol section 2.3: {sorted(CELL_BY_NAME)}")
+        if CELL_BY_NAME[n].structure == "C" and rule_c_open():
+            raise ValueError(f"{n}: rule C is not runnable until the registration answers RULE_C_QUESTIONS:\n  "
+                             + "\n  ".join(RULE_C_QUESTIONS))
         out.append(CELL_BY_NAME[n])
     return tuple(out)
 
 
-def truth(cell: Cell, cov_a, cov_b, vol_a, vol_b, scalar=None):
+def truth(cell: Cell, cov_a, cov_b, vol_a, vol_b, scalar=None, rule_c=None):
     """(tau, p1, p0) over the trial's enrolled lesions (rows in the same order as the inputs). ``scalar``: lesion
-    volume (V) or principal coordinate (P) of the same lesions; the ranks are cut among them."""
+    volume (V) or principal coordinate (P) of the same lesions; the ranks are cut among them. ``rule_c`` (draft 10,
+    structure C only): the scores of the same rows and the trial's calibration, from rule_c_scores."""
     if cell.structure == "H":
         return two_halves(cov_a, cov_b, vol_a, vol_b, cell.t, cell.level)
     if cell.structure in ("V", "P"):
         if scalar is None:
             raise ValueError(f"{cell.name} needs the lesions' {'volume' if cell.structure == 'V' else 'coordinate'}")
         return rank_truth(scalar, cell.level)
+    if cell.structure == "C":
+        if rule_c is None:
+            raise ValueError(f"{cell.name} needs the rule C scores and calibration (rule_c_scores)")
+        return csr.effect(rule_c["D"], rule_c["S_A"], rule_c["S_B"], rule_c["factor"])
     n = len(np.atleast_1d(cov_a))
     return np.zeros(n), np.full(n, 0.5), np.full(n, 0.5)
 
 
-def true_quantities(cell: Cell, cov_a, cov_b, scalar=None) -> Optional[np.ndarray]:
-    """The inputs of rungs a and b (section 4): c_A, c_B (H); the volume (V); the coordinate (P); none for N."""
+def true_quantities(cell: Cell, cov_a, cov_b, scalar=None, rule_c=None) -> Optional[np.ndarray]:
+    """The inputs of rungs a and b (section 4): c_A, c_B (H); the volume (V); the coordinate (P); none for N;
+    draft 10: D, S_A, S_B for C ("the coverages D and S read"; which form of S is Q5)."""
     if cell.structure == "H":
         return np.column_stack([np.asarray(cov_a, float), np.asarray(cov_b, float)])
     if cell.structure in ("V", "P"):
         return np.asarray(scalar, float).reshape(-1, 1)
+    if cell.structure == "C":
+        return np.column_stack([rule_c[k] for k in rule_c["m_a_keys"]])
     return None
+
+
+def rule_c_scores(cell: Cell, d_raw, sa_raw, sb_raw, calib: Dict, spec: RuleCSpec) -> Dict:
+    """Draft 10. The scores of one trial's rows under its calibration (grid_run.calibrate_rule_c): D, S_A, S_B
+    scaled by the pool's 95th percentile and clipped; in the discrete form S_A and S_B binarised at the trial's
+    thresholds; the form's scale c. Returns the dict that truth() and true_quantities() read."""
+    if cell.structure != "C" or cell.level not in C_FORMS:
+        raise ValueError(f"{cell.name} is not a rule C cell")
+    D = csr.scaled(d_raw, calib["scale_d"])
+    S_A, S_B = csr.scaled(sa_raw, calib["scale_sa"]), csr.scaled(sb_raw, calib["scale_sb"])
+    out = {"D": D, "S_A_cont": S_A, "S_B_cont": S_B}
+    if cell.level == "discrete":
+        out["S_A"], out["S_B"] = csr.binarise(S_A, calib["thr_a"]), csr.binarise(S_B, calib["thr_b"])
+    else:
+        out["S_A"], out["S_B"] = S_A, S_B
+    out["factor"] = float(calib[f"factor_{cell.level}"])
+    out["D_raw"], out["S_A_raw"], out["S_B_raw"] = (np.asarray(x, dtype=np.float64) for x in (d_raw, sa_raw, sb_raw))
+    out["m_a_keys"] = {"as_read": ("D", "S_A", "S_B"), "continuous": ("D", "S_A_cont", "S_B_cont"),
+                       "raw": ("D_raw", "S_A_raw", "S_B_raw")}[spec.m_a_inputs]
+    return out
 
 
 # --------------------------------------------------------------------------- common random numbers

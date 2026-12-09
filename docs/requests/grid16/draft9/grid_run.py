@@ -1,8 +1,14 @@
-"""Scenario grid of Brief 19 task 5: the runner for the 16 cells of protocol section 8 (needs 3, 5, 6, 8). DRAFT 1,
+"""Scenario grid of Brief 19 task 5: the runner for the cells of the grid (needs 3, 4, 5, 6, 8). DRAFT 1,
 auditor, 24 Nov 2026 (DRAFT 8, 30 Nov: trial rows are run 1's again, every enrolled listing row; see Inputs.trial_rows);
 DRAFT 2 the same day, with the points of the second check (see ../AUDIT.md); DRAFT 3 records
 the scikit-learn, tabpfn and torch versions in every provenance (step0/AUDIT_binding.md section 5). Not run on
 real data; locally tested on synthetic arrays only.
+
+DRAFT 10 (9 Dec 2026, job G1, the 33 cells not yet run): any of the 49 cells of protocol section 2.3 (rule_grid.CELLS49)
+can be named; nothing changes for the 16 already run (stage same16 checks it on siena's own inputs against the code of
+commit 6391c6c). Structure C reads coverage_score_rule.py through rule_grid; its per-trial calibration is stage rule_c
+(CPU), which refuses to run while rule_grid.RULE_C is None (the open questions). Stage tables can join the 16 cells'
+files of their own commit (--cells16-dir, --cells16-commit) into tables49/.
 
 Settings (protocol sections 2 and 4): validation pseudo-folds only (extras_folds, clean context; 1,291 held-out
 images in 10 pseudo-folds, refused otherwise); 32 trials (16 networks x 2 splits); enrolment fixed at 5 % by voxel
@@ -30,6 +36,8 @@ Stages (grid16_launch.sh runs them in this order):
   cells         the cells named, replicates [rep_start, rep_start + R)          -> cells/<cell>_r<a>-<b>.csv.gz
   reset_r       section 2.4: sigma_hat from the anchor cell's five replicates and the new R -> R.json
   tables        trial, pooled and per-deficit tables from every cells file      -> tables/*.csv
+  same16        draft 10: the 16 cells' truths and draws equal draft 9's on these inputs (CPU) -> same16.json
+  rule_c        draft 10: rule C's scales, thresholds and scale c per trial (CPU) -> rule_c.json
 Each file under cells/ and free/ has a .json beside it with the commit, the code md5 and the settings it was
 made with; a rerun skips a file only if they match, and stops otherwise. Files under cells/ hold one row per
 (trial, pseudo-fold): sums over its enrolled held-out images, with counts that
@@ -62,6 +70,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import coverage_score_rule as csr
 import grid_measures as gm
 import rule_grid as rg
 import bind_siena  # draft 6: module level; draft 5's import inside main() made the name local there
@@ -70,7 +79,9 @@ N_VAL = 1291
 N_PSEUDO = 10
 OUTCOME_FREE = ("M-a", "M-a'", "M-e", "M-eN")
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODE_FILES = ("rule_grid.py", "grid_measures.py", "grid_run.py", "bind_siena.py", "grid16_launch.sh")
+CODE_FILES = ("rule_grid.py", "grid_measures.py", "grid_run.py", "bind_siena.py", "grid16_launch.sh",
+              "coverage_score_rule.py", "grid33_launch.sh")                        # draft 10: the last two added
+DRAFT9_COMMIT = "6391c6c"          # siena's commit of draft 9, where the 16 cells ran (R from that run's R.json)
 # the test files travel with the code and are committed beside it; test outputs are not kept in this folder
 
 
@@ -82,7 +93,7 @@ class Inputs:
     ``centroid`` per listed image (nan outside the validation set); ``noise_sd`` [n_halves] for M-a'."""
 
     def __init__(self, cov, vols, trials, val, e1, nmf=None, vol=None, centroid=None, noise_sd=None, noise_seed=0,
-                 stored_tr=None):
+                 stored_tr=None, rule_c=None):
         self.cov = np.asarray(cov, dtype=np.float64)
         self.vols = np.asarray(vols, dtype=np.int64)
         self.trials = list(trials)
@@ -93,6 +104,7 @@ class Inputs:
         self.noise_sd = None if noise_sd is None else np.asarray(noise_sd, dtype=np.float64)
         self.noise_seed = int(noise_seed)
         self.stored_tr = stored_tr
+        self.rule_c = rule_c            # draft 10: {"spec": {...}, "trials": {"split|network": calibration}} or None
         self.n_images = self.cov.shape[0]
         self.val_idx = np.concatenate([t for _, t in self.val])
         self._enrol = {}
@@ -162,12 +174,16 @@ def check_validation_only(val, n_val=N_VAL, n_folds=N_PSEUDO, stored=None):
 
 
 # =========================================================================== truths per trial
-def trial_truth(inp: Inputs, i: int, cell: rg.Cell):
+def trial_truth(inp: Inputs, i: int, cell: rg.Cell, rgmod=rg):
     """tau, p1, p0 and the true quantities over the listing (nan outside the trial's enrolled images; draft 8: every
     enrolled listing row, as run 1). V and P: ranks and principal axis among the trial's enrolled images, all
-    pseudo-folds together, so that a lesion's effect does not depend on the pseudo-fold."""
+    pseudo-folds together, so that a lesion's effect does not depend on the pseudo-fold. ``rgmod`` (draft 10): the
+    rule module; stage same16 passes draft 9's to compare. C: the scores under the trial's calibration (stage rule_c)."""
     s, k, j1, j0 = inp.trials[i]
     idx = np.flatnonzero(inp.trial_rows(i))
+    if cell.structure == "C":
+        return _rule_c_truth(inp, i, cell, idx)
+    m = rgmod
     scalar = None
     if cell.structure in ("V", "P"):
         if inp.vol is None or not (np.isfinite(inp.vol[idx]).all() and np.isfinite(inp.centroid[idx]).all()):
@@ -176,12 +192,182 @@ def trial_truth(inp: Inputs, i: int, cell: rg.Cell):
     if cell.structure == "V":
         scalar = inp.vol[idx]
     elif cell.structure == "P":
-        scalar = rg.principal_coordinate(inp.centroid[idx])
-    tau, p1, p0 = rg.truth(cell, inp.cov[idx, j1], inp.cov[idx, j0], inp.vols[j1], inp.vols[j0], scalar)
+        scalar = m.principal_coordinate(inp.centroid[idx])
+    tau, p1, p0 = m.truth(cell, inp.cov[idx, j1], inp.cov[idx, j0], inp.vols[j1], inp.vols[j0], scalar)
     full = lambda v: _scatter(inp.n_images, idx, v)
-    xq = rg.true_quantities(cell, inp.cov[idx, j1], inp.cov[idx, j0], scalar)
+    xq = m.true_quantities(cell, inp.cov[idx, j1], inp.cov[idx, j0], scalar)
     X = None if xq is None else _scatter(inp.n_images, idx, xq)
     return full(tau), full(p1), full(p0), X
+
+
+def _rule_c_spec() -> rg.RuleCSpec:
+    if rg.RULE_C is None:
+        raise SystemExit("rule C is open: the registration does not answer rule_grid.RULE_C_QUESTIONS:\n  "
+                         + "\n  ".join(rg.RULE_C_QUESTIONS))
+    return rg.RULE_C
+
+
+def _rule_c_truth(inp: Inputs, i: int, cell: rg.Cell, idx):
+    """Draft 10: structure C on trial i's rows, under the calibration of stage rule_c made with this spec."""
+    spec = _rule_c_spec()
+    s, k, j1, j0 = inp.trials[i]
+    if inp.rule_c is None:
+        raise SystemExit(f"{cell.name} needs --rule-c (stage rule_c)")
+    if inp.rule_c["spec"] != spec.record():
+        raise SystemExit(f"{cell.name}: rule_c.json was made with another reading of rule C: rerun stage rule_c")
+    calib = inp.rule_c["trials"][f"{s}|{k}"]
+    raw = spec.read(inp.cov[idx], inp.vols, j1, j0)
+    sc = rg.rule_c_scores(cell, *raw, calib, spec)
+    tau, p1, p0 = rg.truth(cell, None, None, None, None, rule_c=sc)
+    full = lambda v: _scatter(inp.n_images, idx, v)
+    return full(tau), full(p1), full(p0), _scatter(inp.n_images, idx, rg.true_quantities(cell, None, None, rule_c=sc))
+
+
+def _fold_pehe0(inp: Inputs, i: int, tau_full) -> float:
+    """The trial's M-0 PEHE as section 5 aggregates it (b13_oracle): root mean square of tau over each kept
+    pseudo-fold's enrolled held-out validation images, mean over the kept pseudo-folds; nan if the trial is blanked."""
+    en = inp.trial_rows(i)
+    vals, n_te = [], 0
+    for rest, te in inp.val:
+        r_en, t_en = rest[en[rest]], te[en[te]]
+        if len(r_en) < gm.MIN_TRAIN_ENROLLED or len(t_en) == 0:
+            continue
+        vals.append(csr.rms(tau_full[t_en]))
+        n_te += len(t_en)
+    return float(np.mean(vals)) if vals and n_te >= gm.MIN_TEST_TRIAL else float("nan")
+
+
+def _pooled_over_splits(inp: Inputs, per_trial: Dict[int, float]) -> float:
+    """Mean over the trials of a split, then mean of the two splits (gm.pooled)."""
+    by = [np.nanmean([v for i, v in per_trial.items() if inp.trials[i][0] == sp]) for sp in rg.SPLITS]
+    return float(np.mean(by))
+
+
+def calibrate_rule_c(inp: Inputs, spec: rg.RuleCSpec) -> Dict:
+    """Draft 10, stage rule_c (CPU, no fit): per trial, the 95th-percentile scales of D, S_A and S_B over the pool,
+    the discrete thresholds, and the scale c of each form that matches the root mean square of tau to that of
+    H-S0-T5 (coverage_score_rule.factor_for_rms), with the headroom cap. The pools and scopes are the spec's
+    (rule_grid.RULE_C_QUESTIONS). Returns {"spec": spec.record(), "trials": {"split|network": {...}}, "summary"}."""
+    step = rg.CELL_BY_NAME["H-S0-T5-bin"]
+    out, parts = {}, []
+    is_val = np.zeros(inp.n_images, dtype=bool)
+    is_val[inp.val_idx] = True
+    for i, (s, k, j1, j0) in enumerate(inp.trials):
+        en = inp.trial_rows(i)
+        pool = {"trial": en, "trial_validation": en & is_val, "listing": np.ones(inp.n_images, dtype=bool)}
+        pool = np.flatnonzero(pool[spec.scale_pool])
+        rows = np.flatnonzero(en)
+        tgt = np.flatnonzero(en if spec.target_rows == "trial" else en & is_val)
+        read = lambda r: spec.read(inp.cov[r], inp.vols, j1, j0)
+        d_p, sa_p, sb_p = read(pool)
+        cal = {"scale_d": csr.pool_scale(d_p), "scale_sa": csr.pool_scale(sa_p), "scale_sb": csr.pool_scale(sb_p)}
+        fa, fb = spec.disc_frac(dict(cov=inp.cov, vols=inp.vols, trials=inp.trials, i=i, rows=inp.trial_rows,
+                                     is_val=is_val))
+        cal.update(frac_a=float(fa), frac_b=float(fb),
+                   thr_a=csr.discrete_threshold(csr.scaled(sa_p, cal["scale_sa"]), fa),
+                   thr_b=csr.discrete_threshold(csr.scaled(sb_p, cal["scale_sb"]), fb))
+        # every enrolled row, scored as the truth will be; the step's tau on the same rows
+        d_r, sa_r, sb_r = read(rows)
+        D = csr.scaled(d_r, cal["scale_d"])
+        SA, SB = csr.scaled(sa_r, cal["scale_sa"]), csr.scaled(sb_r, cal["scale_sb"])
+        forms = {"graded": (SA, SB), "discrete": (csr.binarise(SA, cal["thr_a"]), csr.binarise(SB, cal["thr_b"]))}
+        tau_step = rg.truth(step, inp.cov[rows, j1], inp.cov[rows, j0], inp.vols[j1], inp.vols[j0])[0]
+        sel = np.isin(rows, tgt)
+        parts.append(dict(key=f"{s}|{k}", i=i, cal=cal, rows=rows, sel=sel, step=tau_step, D=D, forms=forms))
+        out[f"{s}|{k}"] = cal
+
+    def put(cal, form, f):
+        cal.update({f"factor_{form}": f["factor"], f"capped_{form}": f["capped"],
+                    f"target_rms_{form}": f["target_rms"], f"achieved_rms_{form}": f["achieved_rms"]})
+
+    for form in rg.C_FORMS:
+        if form == "discrete" and spec.discrete_scale == "graded_factor":
+            for p in parts:
+                p["cal"].update(factor_discrete=p["cal"]["factor_graded"], capped_discrete=p["cal"]["capped_graded"],
+                                target_rms_discrete=p["cal"]["target_rms_graded"])
+            continue
+        if spec.target_scope == "trial":
+            for p in parts:
+                sl = p["sel"]
+                put(p["cal"], form, csr.factor_for_rms(p["D"][sl], p["forms"][form][0][sl], p["forms"][form][1][sl],
+                                                     csr.rms(p["step"][sl])))
+        elif spec.target_scope == "pooled":
+            cat = lambda key: np.concatenate([(p[key] if key != "SA" and key != "SB" else
+                                               p["forms"][form][0 if key == "SA" else 1])[p["sel"]] for p in parts])
+            f = csr.factor_for_rms(cat("D"), cat("SA"), cat("SB"), csr.rms(cat("step")))
+            for p in parts:
+                put(p["cal"], form, f)
+        else:                                                 # "pehe0": section 5's aggregation of M-0's PEHE
+            full = lambda p, v: _scatter(inp.n_images, p["rows"], v)
+            target = _pooled_over_splits(inp, {p["i"]: _fold_pehe0(inp, p["i"], full(p, p["step"])) for p in parts})
+            base = _pooled_over_splits(inp, {p["i"]: _fold_pehe0(inp, p["i"], full(
+                p, csr.BETA * p["D"] * (p["forms"][form][0] - p["forms"][form][1]))) for p in parts})
+            c = target / base
+            capped = bool(c > csr.headroom_factor())
+            c = min(c, csr.headroom_factor())
+            achieved = _pooled_over_splits(inp, {p["i"]: _fold_pehe0(inp, p["i"], full(
+                p, csr.effect(p["D"], *p["forms"][form], c)[0])) for p in parts})
+            for p in parts:
+                put(p["cal"], form, dict(factor=c, capped=capped, target_rms=target, achieved_rms=achieved))
+    if spec.discrete_scale == "graded_factor":
+        for p in parts:
+            sl = p["sel"]
+            p["cal"]["achieved_rms_discrete"] = csr.rms(csr.effect(p["D"][sl], p["forms"]["discrete"][0][sl],
+                                                                   p["forms"]["discrete"][1][sl],
+                                                                   p["cal"]["factor_discrete"])[0])
+    capped = sorted({f"{p['key']}:{form}" for p in parts for form in rg.C_FORMS if p["cal"][f"capped_{form}"]})
+    if capped and spec.on_cap == "stop":
+        raise SystemExit(f"rule C: the headroom cap stops the match in {len(capped)} trial-forms (spec on_cap=stop)")
+    summary = {"trials": len(out), "capped": capped, "cap": csr.headroom_factor(), "alpha": csr.ALPHA,
+               "beta": csr.BETA}
+    return {"spec": spec.record(), "trials": out, "summary": summary}
+
+
+def same16(inp: Inputs, rg9, replicates: Sequence[int], seed: int = 0) -> Dict:
+    """Draft 10, stage same16 (CPU): for each of the 16 cells already run and each trial, the truth (tau, p1, p0,
+    the true quantities) from draft 9's rule module ``rg9`` equals draft 10's bit for bit, and so do the common random
+    numbers of every replicate. Returns counts; any difference makes main() stop."""
+    out = {"cells": 0, "trials": len(inp.trials), "arrays": 0, "differing": [], "draw_arrays": 0,
+           "draws_differing": [], "cells16_names_equal": [c.name for c in rg9.CELLS16] == [c.name for c in rg.CELLS16]}
+    for c9 in rg9.CELLS16:
+        c10 = rg.CELL_BY_NAME[c9.name]
+        out["cells"] += 1
+        for i in range(len(inp.trials)):
+            a, b = trial_truth(inp, i, c9, rgmod=rg9), trial_truth(inp, i, c10)
+            for name, x, y in zip(("tau", "p1", "p0", "X"), a, b):
+                out["arrays"] += 1
+                if (x is None) != (y is None) or (x is not None and not np.array_equal(x, y, equal_nan=True)):
+                    out["differing"].append(f"{c9.name}:{inp.trials[i][0]}|{inp.trials[i][1]}:{name}")
+    for (s, k, _, _) in inp.trials:
+        for r in replicates:
+            d9, d10 = rg9.crn_draws(seed, r, s, k, inp.n_images), rg.crn_draws(seed, r, s, k, inp.n_images)
+            for key in d10:
+                out["draw_arrays"] += 1
+                if key not in d9 or not np.array_equal(d9[key], d10[key]):
+                    out["draws_differing"].append(f"{s}|{k}:r{r}:{key}")
+    out["passed"] = bool(out["cells16_names_equal"] and not out["differing"] and not out["draws_differing"]
+                         and out["cells"] == 16)
+    return out
+
+
+def load_rule_grid_at(commit: str = DRAFT9_COMMIT, path: Optional[str] = None):
+    """Draft 9's rule module as a separate module object: from ``path`` if given, else ``git show <commit>:./rule_grid.py``
+    in this tree. Its import of nothing but numpy, hashlib and dataclasses is unchanged at 6391c6c."""
+    import importlib.util
+    import tempfile
+    if path is None:
+        src = subprocess.run(["git", "-C", HERE, "show", f"{commit}:./rule_grid.py"], capture_output=True, text=True)
+        if src.returncode != 0:
+            raise SystemExit(f"rule_grid.py at {commit} is not in this tree: {src.stderr.strip()}")
+        tmp = tempfile.NamedTemporaryFile("w", suffix="_rule_grid_d9.py", delete=False, encoding="utf-8", newline="")
+        tmp.write(src.stdout)
+        tmp.close()
+        path = tmp.name
+    spec = importlib.util.spec_from_file_location("rule_grid_draft9", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod            # dataclasses look their module up while the class is built
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _scatter(n, idx, v):
@@ -383,6 +569,25 @@ def tables(rows):
             "mc": gm.mc_summary(tr)}
 
 
+def read_cell_files(out, prov, keep=None, tag=""):
+    """Rows and commits of out/cells/*.csv.gz, the anchor gate's file excepted (it used run 1's draws: not a grid
+    cell). ``keep``: cell names to read (draft 10, the 16 cells' folder). Each file's md5 goes into the provenance."""
+    import pandas as pd
+    rows, commits = [], set()
+    for p in sorted(glob.glob(os.path.join(out, "cells", "*.csv.gz"))):
+        if p.endswith("_gate.csv.gz"):
+            continue
+        d = pd.read_csv(p)
+        if keep is not None:
+            d = d[d.cell.isin(keep)]
+            if d.empty:
+                continue
+        commits.add(json.load(open(p[:-len(".csv.gz")] + ".json"))["commit"])
+        rows += d.to_dict("records")
+        prov.setdefault("inputs", {})[tag + os.path.basename(p)] = md5(p)
+    return rows, commits
+
+
 # =========================================================================== provenance and the clean tree
 def md5(path):
     h = hashlib.md5()
@@ -529,8 +734,16 @@ def load_inputs(a, prov) -> Tuple[Inputs, List[str]]:
         if not np.isfinite(noise_sd).all() or (noise_sd < 0).any():
             sys.exit("residual_sd.csv holds a missing or negative SD")
         inputs["residual_sd"] = md5(a.residual_sd)
+    rule_c = None
+    if getattr(a, "rule_c", None):                              # draft 10: stage rule_c's record
+        rule_c = json.load(open(a.rule_c))
+        if rule_c.get("listing_md5") != lmd5:
+            sys.exit("rule_c.json: made on another listing")
+        if rule_c.get("commit") != prov.get("commit"):
+            sys.exit(f"rule_c.json was made at commit {rule_c.get('commit')}, this tree is {prov.get('commit')}")
+        inputs["rule_c"] = md5(a.rule_c)
     return Inputs(cov, vols, trials, val, e1, nmf, vol, centroid, noise_sd, a.seed,
-                  stored_tr=[tr for _, tr, _, _ in folds]), files
+                  stored_tr=[tr for _, tr, _, _ in folds], rule_c=rule_c), files
 
 
 def fold_rows(name, stored):
@@ -612,10 +825,35 @@ def _write(path, rows, settings):
     os.replace(path + ".part", path)
 
 
-def run_cell_files(inp, cells, est, reps, seed, out, gate, settings, fits=None, log=print):
+FREE_SAME = ("seed", "final_continuous", "inputs", "unverified_bindings", "truth", "gate")
+
+
+def _free_from(free_from, commit, truth, fset):
+    """Draft 10: the outcome-free rows of ``truth`` written by the 16 cells' run (folder ``free_from``, commit
+    ``commit``), when this folder has none: protocol 2.2, rungs a and e are computed once per rule and shared by the
+    two outcome types. Used only if that file's record has the same seed, inputs (md5 of every input file), final-model
+    setting and bindings as this run; otherwise stop. Returns (path, record) or None when the 16 had no such rule."""
+    if not free_from:
+        return None
+    path = os.path.join(free_from, "free", f"{truth}_grid.csv.gz")
+    if not os.path.exists(path):
+        return None
+    rec = json.load(open(path[:-len(".csv.gz")] + ".json"))
+    if not commit or not str(rec.get("commit", "")).startswith(commit):
+        sys.exit(f"{path} was made at commit {rec.get('commit')}, not at {commit}")
+    diff = [k for k in FREE_SAME if rec.get(k) != fset.get(k)]
+    if diff:
+        sys.exit(f"{path}: {diff} differ from this run; rungs a and e cannot be shared: stop and report")
+    return path, rec
+
+
+def run_cell_files(inp, cells, est, reps, seed, out, gate, settings, fits=None, log=print, free_from=None,
+                   free_from_commit=None):
     """Run each cell and write cells/<cell>_<block>.csv.gz. Outcome-free rows are written once per truth, at its
     first replicate block (free/<truth>_<grid|gate>.csv.gz), and copied into each cell of that truth. A file that
-    exists is reused only if its settings match. Returns the seconds spent per cell."""
+    exists is reused only if its settings match. Returns the seconds spent per cell. Draft 10: ``free_from`` (the 16
+    cells' folder) and ``free_from_commit``: a rule whose binary cell ran there takes its outcome-free rows from there
+    (_free_from), with the file's md5 in the cell's settings."""
     import pandas as pd
     for sub_ in ("cells", "free"):
         os.makedirs(os.path.join(out, sub_), exist_ok=True)
@@ -627,14 +865,20 @@ def run_cell_files(inp, cells, est, reps, seed, out, gate, settings, fits=None, 
         fset = dict(settings, truth=c.truth_key, gate=bool(gate))
         path = os.path.join(out, "cells", f"{c.name}_{block}.csv.gz")
         free_path = os.path.join(out, "free", f"{c.truth_key}_{'gate' if gate else 'grid'}.csv.gz")
+        have_free = os.path.exists(free_path)
+        first_block = gate or reps[0] == 0
+        src16 = None if (have_free or gate or not first_block) else _free_from(free_from, free_from_commit,
+                                                                               c.truth_key, fset)
+        if src16 is not None:
+            cset["free_from"] = {"file": os.path.basename(src16[0]), "md5": md5(src16[0]), "commit": src16[1]["commit"]}
         if os.path.exists(path):
             _settings_ok(path, cset)
             log(f"{c.name}: {os.path.basename(path)} exists with the same settings, skipped")
             continue
-        have_free = os.path.exists(free_path)
         if have_free:
             _settings_ok(free_path, fset)
-        first_block = gate or reps[0] == 0
+        if src16 is not None:
+            have_free, free_path = True, src16[0]
         rows = run_cells(inp, [c], est, reps, seed, anchor_gate=gate, fit_counter=fits, log=log,
                          skip_free=(c.truth_key,) if (have_free or not first_block) else ())
         if first_block:
@@ -652,8 +896,9 @@ def run_cell_files(inp, cells, est, reps, seed, out, gate, settings, fits=None, 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--stage", required=True,
-                    choices=["labels", "residual_sd", "shares", "nmf", "anchor_gate", "cells", "reset_r", "tables"])
-    ap.add_argument("--cells", nargs="*", default=[], help="names among the 16 of protocol section 8")
+                    choices=["labels", "residual_sd", "shares", "nmf", "anchor_gate", "cells", "reset_r", "tables",
+                             "same16", "rule_c"])
+    ap.add_argument("--cells", nargs="*", default=[], help="names among the 49 of protocol section 2.3")
     ap.add_argument("--replicates", type=int, default=5)
     ap.add_argument("--rep-start", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -667,6 +912,13 @@ def main(argv=None):
     ap.add_argument("--final-continuous", choices=["yes", "no"], default="no",
                     help="step 0 point 5: does the final model accept real-valued context outcomes")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--rule-c", help="draft 10: rule_c.json of stage rule_c (C cells)")
+    ap.add_argument("--cells16-dir", help="draft 10, stage tables: the output folder of the 16 cells (draft 9)")
+    ap.add_argument("--cells16-commit", help="draft 10, stage tables: that folder's commit (6391c6c)")
+    ap.add_argument("--free-from", help="draft 10, stage cells: the 16 cells' folder, whose rungs a and e are shared")
+    ap.add_argument("--free-from-commit", default=DRAFT9_COMMIT, help="its commit")
+    ap.add_argument("--join", nargs=2, action="append", default=[], metavar=("DIR", "COMMIT"),
+                    help="draft 10, stage tables: another folder of cells and its commit (e.g. the C cells')")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
 
@@ -676,21 +928,30 @@ def main(argv=None):
     tag = a.stage
 
     if a.stage == "tables":
-        import pandas as pd
-        rows = []
-        commits = set()
-        for p in sorted(glob.glob(os.path.join(a.out, "cells", "*.csv.gz"))):
-            if p.endswith("_gate.csv.gz"):          # the anchor gate used run 1's draws: not a grid cell
-                continue
-            commits.add(json.load(open(p[:-len(".csv.gz")] + ".json"))["commit"])
-            rows += pd.read_csv(p).to_dict("records")
-            prov.setdefault("inputs", {})[os.path.basename(p)] = md5(p)
+        rows, commits = read_cell_files(a.out, prov)
         if len(commits) != 1:
             sys.exit(f"the cell files come from {len(commits)} commits: {sorted(commits)}")
-        os.makedirs(os.path.join(a.out, "tables"), exist_ok=True)
+        sub = "tables"
+        joins = ([(a.cells16_dir, a.cells16_commit, {c.name for c in rg.CELLS16})] if a.cells16_dir else []) +                 [(d, c, {x.name for x in rg.CELLS49}) for d, c in a.join]
+        if joins:                                   # draft 10: the 49 cells, from folders of named commits
+            prov["commits"] = {"cells33": sorted(commits)[0]}
+            seen = {r["cell"] for r in rows}
+            for n_, (d, cm, keep) in enumerate(joins):
+                if not cm or len(cm) < 7:
+                    sys.exit(f"{d}: the folder's commit is needed (at least 7 characters)")
+                more, cs = read_cell_files(d, prov, keep=keep, tag=f"join{n_}/")
+                if len(cs) != 1 or not next(iter(cs)).startswith(cm):
+                    sys.exit(f"the files of {d} come from {sorted(cs)}, not from {cm}")
+                if seen & {r["cell"] for r in more}:
+                    sys.exit(f"a cell appears in two folders ({sorted(seen & {r['cell'] for r in more})})")
+                seen |= {r["cell"] for r in more}
+                rows += more
+                prov["commits"]["cells16" if n_ == 0 and a.cells16_dir else f"join{n_}"] = sorted(cs)[0]
+            sub = "tables49"
+        os.makedirs(os.path.join(a.out, sub), exist_ok=True)
         for name, df in tables(rows).items():
-            df.to_csv(os.path.join(a.out, "tables", f"{name}.csv"), index=False)
-        json.dump(prov, open(os.path.join(a.out, "tables", "provenance_tables.json"), "w"), indent=1)
+            df.to_csv(os.path.join(a.out, sub, f"{name}.csv"), index=False)
+        json.dump(prov, open(os.path.join(a.out, sub, "provenance_tables.json"), "w"), indent=1)
         return
 
     if a.stage == "reset_r":
@@ -705,7 +966,24 @@ def main(argv=None):
         return
 
     inp, files = load_inputs(a, prov)
-    if a.stage == "residual_sd":
+    if a.stage == "same16":
+        res = same16(inp, load_rule_grid_at(DRAFT9_COMMIT), replicates=range(a.rep_start, a.rep_start + a.replicates),
+                     seed=a.seed)
+        prov["same16"] = dict(res, differing=res["differing"][:50], draws_differing=res["draws_differing"][:50],
+                              old_commit=DRAFT9_COMMIT)
+        json.dump(prov, open(os.path.join(a.out, "same16.json"), "w"), indent=1)
+        print(json.dumps({k: v for k, v in res.items() if not isinstance(v, list)}))
+        if not res["passed"]:
+            sys.exit("same16: the 16 cells differ from draft 9's on these inputs: stop and report")
+        return
+    if a.stage == "rule_c":
+        spec = _rule_c_spec()                                   # exits while the questions are open
+        rec = calibrate_rule_c(inp, spec)
+        rec.update(listing_md5=prov["listing_md5"], commit=prov["commit"])
+        json.dump(rec, open(os.path.join(a.out, "rule_c.json"), "w"), indent=1)
+        prov["rule_c_summary"] = rec["summary"]
+        print(json.dumps(rec["summary"]))
+    elif a.stage == "residual_sd":
         import pandas as pd
         pd.DataFrame(residual_sd(inp, threads=a.threads)).to_csv(os.path.join(a.out, "residual_sd.csv"), index=False)
     elif a.stage == "shares":
@@ -735,6 +1013,8 @@ def main(argv=None):
             sys.exit("cells V and P need --lesion-scalars")
         if any(c.structure == "H" for c in cells) and a.stage == "cells" and inp.noise_sd is None:
             sys.exit("cells H need --residual-sd for M-a' (step 0 point 4)")
+        if any(c.structure == "C" for c in cells) and inp.rule_c is None:
+            sys.exit("cells C need --rule-c (stage rule_c)")
         if len(a.final_ckpt) != 3:
             sys.exit("three final-model checkpoints (seeds 0, 1, 2) are needed")
         if a.stage == "cells" and inp.nmf is None:
@@ -749,7 +1029,7 @@ def main(argv=None):
                     "unverified_bindings": prov["unverified_bindings"]}
         fits = {}
         prov["timing_s"] = run_cell_files(inp, cells, est, reps, a.seed, a.out, a.stage == "anchor_gate", settings,
-                                          fits)
+                                          fits, free_from=a.free_from, free_from_commit=a.free_from_commit)
         prov["fits"] = fits
         if a.stage == "anchor_gate":
             rows = pd.read_csv(os.path.join(a.out, "cells", f"{rg.ANCHOR.name}_gate.csv.gz")).to_dict("records")

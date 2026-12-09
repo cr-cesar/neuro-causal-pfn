@@ -1,4 +1,4 @@
-"""Tests of rule_grid.py on synthetic arrays only (no image, no patient file)."""
+"""Tests of rule_grid.py on synthetic arrays only (no image, no patient file). Draft 10: the 49 cells."""
 import ast
 import os
 import subprocess
@@ -174,10 +174,52 @@ def test_the_16_cells_in_the_order_of_section_8():
 
 
 def test_other_cells_are_refused():
-    with pytest.raises(ValueError):
-        rg.cells_from_names(["H-S2-T3-bin"])
-    with pytest.raises(ValueError):
-        rg.cells_from_names(["C-graded-bin"])
+    """Draft 10: the 49 cells of section 2.3 are accepted (draft 9 refused H-S2-T3-bin); nothing else is, and the C
+    cells are refused while rule C is open."""
+    assert rg.cells_from_names(["H-S2-T3-bin"])[0] == rg.Cell("H", "S2", 0.03, "bin")
+    for bad in ("H-S5-T5-bin", "H-S0-T4-bin", "V-S0-cont-x", "P-S1-cont", "N-ord", "C-graded-cont-2", "C-discrete-cont"):
+        with pytest.raises(ValueError):
+            rg.cells_from_names([bad])
+    assert rg.RULE_C is None
+    for c in ("C-graded-bin", "C-discrete-bin", "C-graded-cont"):
+        with pytest.raises(ValueError, match="RULE_C_QUESTIONS|Q1"):
+            rg.cells_from_names([c])
+
+
+# ---------------------------------------------------------------- draft 10: the 49 cells of section 2.3
+def test_the_49_cells_are_the_blocks_of_section_2_3():
+    names = [c.name for c in rg.CELLS49]
+    assert len(names) == 49 == len(set(names))
+    by = lambda x: [c for c in rg.CELLS49 if c.structure == x]
+    assert len(by("H")) == 30                                         # block 1: S (5) x T (3) x O (2)
+    assert {(c.level, c.t, c.outcome) for c in by("H")} == {(lv, t, o) for lv in rg.SHARPNESS
+                                                           for t in rg.THRESHOLDS.values() for o in rg.OUTCOMES}
+    vp = by("V") + by("P")
+    assert len(vp) == 14                                              # block 2: 10 binary + S0, S4 continuous x 2
+    assert sorted(c.name for c in vp if c.outcome == "cont") == ["P-S0-cont", "P-S4-cont", "V-S0-cont", "V-S4-cont"]
+    assert [c.name for c in by("C")] == ["C-graded-bin", "C-discrete-bin", "C-graded-cont"]   # block 3
+    assert [c.name for c in by("N")] == ["N-bin", "N-cont"]           # block 4
+    assert all(c.t is None for c in rg.CELLS49 if c.structure != "H")
+
+
+def test_the_33_cells_are_the_49_minus_the_16():
+    c16, c33 = {c.name for c in rg.CELLS16}, [c.name for c in rg.CELLS33]
+    assert len(c33) == 33 == len(set(c33))
+    assert set(c33) == {c.name for c in rg.CELLS49} - c16 and not set(c33) & c16
+    assert c16 <= {c.name for c in rg.CELLS49}
+    # within a rule the binary cell runs before the continuous one when both are new
+    for c in rg.CELLS33:
+        if c.outcome == "cont":
+            twin = c.name[:-len("cont")] + "bin"
+            if twin in c33:
+                assert c33.index(twin) < c33.index(c.name)
+    assert c33[-3:] == ["C-graded-bin", "C-graded-cont", "C-discrete-bin"]   # rule C waits at the end
+
+
+def test_in_prior_is_still_the_three_cells_of_section_4():
+    assert [c.name for c in rg.CELLS49 if c.in_prior] == ["H-S0-T3-bin", "H-S0-T5-bin", "H-S0-T8-bin"]
+    assert rg.CELL_BY_NAME["C-graded-cont"].truth_key == rg.CELL_BY_NAME["C-graded-bin"].truth_key == "C-graded"
+    assert rg.CELL_BY_NAME["N-cont"].truth_key == "N"
 
 
 def test_null_rule():
