@@ -35,6 +35,9 @@ one patient can straddle the split). ``group_folds`` splits by patient with
 the lesion->patient table received from Giles (``load_group_table``): only
 the earliest image of each patient is tested, and the ``paper`` table marks
 his single-acquisition patients, which gives his test set (2,828 patients).
+``table_folds`` reads the folds stored in a fold table (``load_fold_table``:
+filename, group, rank, fold) instead of recomputing them, so the partition does
+not depend on how the files are named or sorted.
 
 Encoders. A frozen encoder trained on the full lesion set has seen the test
 images (anatomical leakage; outcomes are simulated after the fact, so there is
@@ -575,6 +578,62 @@ def group_folds(files: Sequence[str], groups: Dict[str, Tuple[str, int]],
         else:
             raise ValueError("mode must be 'giles' or 'strict'")
         folds.append((np.array(sorted(tr)), np.array(sorted(te))))
+    return folds
+
+
+def load_fold_table(path: str) -> Dict[str, Tuple[str, int, int]]:
+    """``filename -> (group, rank, fold)`` from the fold table (columns
+    filename, group, rank, fold). ``fold`` is the stored test fold of the image
+    (0 .. n_folds-1) or -1 for an image that is never tested (it trains in
+    every fold). Duplicated file names are an error."""
+    import csv
+
+    table: Dict[str, Tuple[str, int, int]] = {}
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        need = {"filename", "group", "rank", "fold"}
+        if not need <= set(reader.fieldnames or ()):
+            raise ValueError(f"{path}: fold table needs columns {sorted(need)}, "
+                             f"found {reader.fieldnames}")
+        for r in reader:
+            name = os.path.basename(r["filename"])
+            if name in table:
+                raise ValueError(f"{path}: file {name} listed twice")
+            table[name] = (str(r["group"]), int(r["rank"]), int(r["fold"]))
+    return table
+
+
+def table_folds(files: Sequence[str], table: Dict[str, Tuple[str, int, int]],
+                n_folds: int = 10):
+    """Folds read from the fold table, not recomputed.
+
+    Fold K's test side is every listed image whose table ``fold`` equals K.
+    Its training side is every other listed image (``fold == -1`` included),
+    except images whose group has an image in fold K's test side: a patient
+    never straddles the split. Every listed file must be in the table, every
+    ``fold`` value must lie in -1 .. n_folds-1, and every fold must test at
+    least one image. Indices are sorted, as in :func:`group_folds`, so the
+    output plugs into the same callers. Images of the table that are absent
+    from the listing are ignored (a listing may be a subset of the table).
+    """
+    names = [os.path.basename(f) for f in files]
+    missing = [nm for nm in names if nm not in table]
+    if missing:
+        raise KeyError(f"{len(missing)} files missing from the fold table, e.g. {missing[:3]}")
+    fold_of = np.array([table[nm][2] for nm in names], dtype=int)
+    bad = sorted({int(k) for k in fold_of if k < -1 or k >= n_folds})
+    if bad:
+        raise ValueError(f"fold table holds fold values {bad} outside -1..{n_folds - 1}")
+    grp = [table[nm][0] for nm in names]
+    folds = []
+    for k in range(n_folds):
+        te = np.flatnonzero(fold_of == k)
+        if len(te) == 0:
+            raise ValueError(f"fold {k} tests no image of the listing")
+        te_groups = {grp[i] for i in te}
+        tr = np.array([i for i in range(len(names))
+                       if fold_of[i] != k and grp[i] not in te_groups], dtype=int)
+        folds.append((tr, te))
     return folds
 
 
