@@ -356,6 +356,23 @@ REGISTRY: List[Experiment] = [
         notes="Close calls warrant extra seeds (section 3.2.3).",
     ),
     Experiment(
+        eid="E13a", arm="Audit", title="E1-bin: E1 with a term on the binarised disconnectome",
+        what_changes="disconnectome recon: MSE -> MSE + (BCE + soft Dice) on the map binarised at 0.5",
+        baseline="E1 (disconnectome VAE, MSE on the sigmoid, 50 latents, N(0,I) prior)",
+        variant="E1's disconnectome VAE with a contour term of weight 1 on the map "
+                "binarised at 0.5 (the map the trials count coverage on), the "
+                "best checkpoint chosen only once beta has reached 1; "
+                "disconnectome channel only.",
+        tiers=("T4",), entry="vae",
+        params={"representation": "lesion", "backbone": "resnet",
+                "w_dice": 0.0, "fusion_mode": "disconnectome", "zdim": 50,
+                "use_ard": False, "disco_contour": 1.0, "select_after_warmup": True},
+        notes="Ported unchanged from audit-brief9 (cc83a62, 2 Nov). The dissertation's "
+              "E1-bin and Phase 1b's V1 (run it with the published 32-epoch budget). "
+              "Trial-informed: the 0.5 cut defines coverage. Uses no atlas and no "
+              "trial label. Post hoc.",
+    ),
+    Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",
         what_changes="training curriculum (1-stage / 2-stage vs 3-stage)",
         baseline="3-stage curriculum",

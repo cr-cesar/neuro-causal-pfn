@@ -109,6 +109,11 @@ def build_runs(exp: Experiment, mode: str, context: Dict) -> List[RunSpec]:
                 "d_lesion": scale_dim(mode, p.get("zdim", ctx_dims[0])),
                 "d_disco": scale_dim(mode, p.get("zdim", ctx_dims[1])),
             }
+            for key in ("disco_contour", "beta_max", "select_after_warmup"):
+                # E13a (E1-bin): only when a variant pins them, so the metadata
+                # of every earlier run is unchanged
+                if key in p:
+                    meta[key] = p[key]
             label = _label(exp.eid, pt, meta)
             runs.append(RunSpec(label=label, kind="fusion_vae", meta=meta))
         return runs
