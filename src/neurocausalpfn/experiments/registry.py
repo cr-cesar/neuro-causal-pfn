@@ -428,6 +428,114 @@ REGISTRY: List[Experiment] = [
         notes="Design document of 8 Dec 2026, Sections 5.3 and 8.3. Tests 'a masked "
               "autoencoder at our budget', not the published 800-epoch one.",
     ),
+    # Phase 1b add-on runs: E1-bin (V1's base) plus one element, trained by
+    # phase1b.train_addon on V1's exact code path. A setting left as None is
+    # one the design leaves to César: the run refuses to start until it is set.
+    Experiment(
+        eid="V2", arm="Phase1b", title="V1 with coordinate channels (Pombo et al., 2023)",
+        what_changes="E1-bin's encoder reads three coordinate channels beside the map",
+        baseline="V1 (E1-bin on all sites)",
+        variant="input = [map, x, y, z], each coordinate the voxel index over the axis length "
+                "minus one, input only (Pombo et al.'s add_coords); decoder unchanged; 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "coords", "settings": {}, "epochs": 32},
+        notes="Design document of 8 Dec 2026, Sections 5.1 and 8.3. Add-on against V1.",
+    ),
+    Experiment(
+        eid="V3", arm="Phase1b", title="P2: E1-bin plus a head that predicts NIHSS",
+        what_changes="E1-bin's loss plus w (1/|S|) sum_S (y_i - g(f(x_i)))^2 on the standardised NIHSS",
+        baseline="V1 (E1-bin on all sites); twin of V4 (and of V5 without amendment A1)",
+        variant="linear head g on the latents; S = the batch's maps with an NIHSS; w by the 1 : 1 rule; "
+                "trains on all maps; 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "head", "epochs": 32,
+                "settings": {"head_input": None, "head_noise": None}},
+        notes="Design document of 8 Dec 2026, Sections 5.5, 8.2, 9.1. Needs a label file (id,nihss).",
+    ),
+    Experiment(
+        eid="V3b", arm="Phase1b", title="E1-bin plus a yes/no head on NIHSS above 5 (amendment A1)",
+        what_changes="E1-bin's loss plus w times the logistic loss of a linear head on 1[NIHSS > 5]",
+        baseline="V3; the one-difference twin of V5 (amendment A1)",
+        variant="as V3 with the label NIHSS > 5 and a logistic loss; 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "head", "epochs": 32,
+                "settings": {"head_input": None, "binary_above": 5}},
+        notes="Design document of 8 Dec 2026, Section 9.1 and amendment A1 (signed).",
+    ),
+    Experiment(
+        eid="V4", arm="Phase1b", title="DLM: the lesion-deficit model of Pombo et al. (2023) on NIHSS",
+        what_changes="E1-bin plus Pombo's label model: the encoder reads NIHSS, a substrate decoder, "
+                     "NIHSS modelled from the overlap of the map with the substrate",
+        baseline="V3 (registered twin)",
+        variant="label hidden at random in training and for every encoded image (amendment A6); "
+                "w by the 1 : 1 rule; 32 epochs; the overlap exported beside the latents.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "dlm", "epochs": 32,
+                "settings": {"label_dropout": None, "hidden_label_input": None, "latent_split": None,
+                             "label_likelihood": None, "validation_label": None}},
+        notes="Design document of 8 Dec 2026, Sections 5.4.3, 9.1; amendment A6 (signed).",
+    ),
+    Experiment(
+        eid="V5", arm="Phase1b", title="PNS: E1-bin plus the PNS risk of CaSN on NIHSS above 5",
+        what_changes="E1-bin's loss plus w (M + SF), CaSN's PNS risk (Yang et al., 2023, Eq. 8)",
+        baseline="V3b (amendment A1); registered V3",
+        variant="linear classifier on the code; intervened code from its own Gaussian encoder "
+                "(min-max); delta 0.7, constraint weight 0.1, KL weight 0.01 and max-step learning "
+                "rate 1e-5 from CaSN's Table 3; 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "casn", "epochs": 32,
+                "settings": {"nihss_above": 5, "surrogate": None, "xi_network": None, "delta": 0.7,
+                             "constraint_form": None, "constraint_weight": 0.1, "xi_kl_weight": 0.01,
+                             "xi_lr": 1e-5, "xi_steps_per_step": None}},
+        notes="Design document of 8 Dec 2026, Sections 5.4.1, 9.1, 9.4; amendment A1 (signed).",
+    ),
+    Experiment(
+        eid="V5s3", arm="Phase1b", title="PNS sensitivity arm: as V5 with NIHSS above 3",
+        what_changes="V5's label cut at NIHSS > 3",
+        baseline="V5",
+        variant="V5 with nihss_above 3; seed 0 only; outside the decisive family.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "casn", "epochs": 32,
+                "settings": {"nihss_above": 3, "surrogate": None, "xi_network": None, "delta": 0.7,
+                             "constraint_form": None, "constraint_weight": 0.1, "xi_kl_weight": 0.01,
+                             "xi_lr": 1e-5, "xi_steps_per_step": None}},
+        notes="Design document of 8 Dec 2026, Sections 8.3 and 9.4.",
+    ),
+    Experiment(
+        eid="V10", arm="Phase1b", title="iVAE with site and age (Khemakhem et al., 2020)",
+        what_changes="E1-bin's prior N(0, I) -> p(z | u) from a network of u; the encoder reads u",
+        baseline="V1 (base twin; V1 is also scored with site and age added)",
+        variant="u = site (one-hot) and standardised age; Gaussian prior, mean and variance from an "
+                "MLP of u (leaky ReLU, as the source); q(z | x, u); 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "ivae", "epochs": 32,
+                "settings": {"prior_hidden": None, "encoder_reads_u": None}},
+        notes="Design document of 8 Dec 2026, Section 5.4.2. Needs a label file (id,site,age) "
+              "covering every map, with site as a number code.",
+    ),
+    Experiment(
+        eid="V11a", arm="Phase1b", title="Coverage head on network group A (amendment A3)",
+        what_changes="E1-bin's loss plus w (1/(M R)) sum (h(mu_i)_r - logit(cov_ir))^2 over the halves "
+                     "of the group-A networks",
+        baseline="V1 (base twin); scored only on the trials of the networks it did not train on",
+        variant="coverage of each half on the map cut at > 0.5 (the trials' count), logit clipped at "
+                "0.001 and 0.999 (the drafted head); 'coverage' mode only; 32 epochs.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "coverage", "epochs": 32,
+                "settings": {"train_networks": None}},
+        notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed). Needs the "
+              "trial atlas folder (--atlas-dir).",
+    ),
+    Experiment(
+        eid="V11b", arm="Phase1b", title="Coverage head on network group B (amendment A3)",
+        what_changes="as V11a, trained on the group-B networks",
+        baseline="V1; scored only on the group-A networks' trials",
+        variant="as V11a, the groups swapped.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "addon", "element": "coverage", "epochs": 32,
+                "settings": {"train_networks": None}},
+        notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed).",
+    ),
     Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",
         what_changes="training curriculum (1-stage / 2-stage vs 3-stage)",
