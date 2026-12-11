@@ -8,8 +8,11 @@
 - The label file is required (columns id, nihss); images without an NIHSS are
   left out and counted in the log, never given a value.
 - NIHSS is standardised with the mean and SD of the training split.
-- 32 epochs (``train.epochs``); the checkpoint kept is the epoch with the
-  lowest validation squared error; the exported code is f(x), the 50 numbers
+- 32 epochs (``train.epochs``); the checkpoint kept follows the Phase 1b
+  rule (``utils.checkpoint_rule``): the epoch with the lowest squared error
+  (its whole objective) on a 10 % inner split of its labelled training maps,
+  drawn before training from the recorded seed; it trains on the other 90 %;
+  the exported code is f(x), the 50 numbers
   before the head, checked to be trained; every checkpoint carries the
   commit, epochs, label-file md5 and the standardisation.
 """
@@ -21,6 +24,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Subset
 
+from ..utils.checkpoint_rule import InnerSelection, fixed_rng, inner_split, write_inner_files
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
@@ -30,7 +34,7 @@ from ..utils.trained_check import (ParamChangeTracker, assert_export_trained,
                                    check_export_reached)
 from .common import (E1BIN_BACKBONE, E1BIN_CHANNELS, BestCheckpoint, FlatEncoder,
                      mean_parts, write_history)
-from .data import Phase1bMaps, list_maps, loader, split_indices
+from .data import Phase1bMaps, list_maps, loader, map_names
 from .labels import Standardiser, image_id, labelled_ids, load_label_table
 
 log = get_logger()
@@ -91,7 +95,10 @@ def run_predict(cfg: Dict):
     scaler = make_grad_scaler(amp)
     in_shape = tuple(cfg["data"]["resolution"])
     ids, raw, counts = _labelled_dataset(cfg)
-    tr_idx, va_idx = split_indices(len(ids), cfg["data"].get("val_frac", 0.1), cfg["seed"])
+    # the checkpoint rule's inner split, over the maps this encoder trains on
+    names = map_names(cfg["data"]["disconnectome_root"], ids)
+    tr_idx, va_idx, split_rec = inner_split(names, cfg["data"].get("inner_seed", cfg["seed"]),
+                                            cfg["data"].get("val_frac", 0.1), cfg.get("held_out"))
     std = Standardiser.fit(raw[tr_idx], cfg["label_columns"])
     y = std.transform(raw)
     dataset = Phase1bMaps(cfg["data"]["disconnectome_root"], in_shape, ids=ids, labels=y)
@@ -110,7 +117,10 @@ def run_predict(cfg: Dict):
     prov["labels"] = dict(counts, standardiser=std.to_dict())
     tracker = ParamChangeTracker(model)
     example = (torch.stack([dataset[int(i)][0] for i in va_idx[:2]]).to(device),)
-    keeper = BestCheckpoint(cfg["out_dir"], "predict", prov)
+    prov["inner_split"] = split_rec
+    write_inner_files(cfg["out_dir"], "predict", names, va_idx, tr_idx)
+    selection = InnerSelection(cfg["out_dir"], "predict", split_rec, bool(cfg.get("keep_every_epoch", False)))
+    keeper = BestCheckpoint(cfg["out_dir"], "predict", prov, selection)
     history = []
 
     def run_epoch(loader, train):
@@ -131,7 +141,8 @@ def run_predict(cfg: Dict):
         tr = run_epoch(train_loader, True)
         if epoch == 0:
             check_export_reached(model, example, "the V6 code f(x)")
-        va = run_epoch(val_loader, False)
+        with fixed_rng(selection.rng_seed, device):      # the inner loss, same draws every epoch
+            va = run_epoch(val_loader, False)
         rec = dict(tr, epoch=epoch + 1, val=va)
         history.append(rec)
         write_history(cfg["out_dir"], "predict", history)

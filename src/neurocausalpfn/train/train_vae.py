@@ -26,6 +26,17 @@ random 0/1 label per image. The input switch of this trainer is
 ``representation`` (lesion, disconnectome, early_fusion = both). Every
 checkpoint (best and last) carries the provenance of utils.provenance; the
 export path is checked by utils.trained_check.
+
+Phase 1b checkpoint rule (``checkpoint_rule = "inner_split"``, set by V1 =
+E13a; approved 11 Dec 2026, ``utils.checkpoint_rule``): the maps given are
+split 90 / 10 before training from the recorded seed ``data.inner_seed``
+(default: the run's seed), refusing any image held out under amendment A5;
+the encoder trains on the 90 %; after every epoch its full objective at the
+final weight (beta = beta_max, so every epoch is scored on the same
+objective), in eval mode with the random draws fixed, is computed on the
+10 %; the best checkpoint is the epoch with the lowest of these losses (every
+epoch is eligible; ``select_after_warmup`` is not used under the rule).
+Without the key (Phase 1 runs) nothing changes.
 """
 import os
 from typing import Dict
@@ -37,6 +48,8 @@ from torch.utils.data import DataLoader, Subset
 from ..causal.pns import soft_pns_value
 from ..data.nifti_dataset import LesionMaskDataset, PairedLesionDisconnectomeDataset
 from ..data.paths import disconnectome_root, lesion_root, set_tier
+from ..utils.checkpoint_rule import (InnerSelection, dataset_names, fixed_rng, inner_split,
+                                     write_inner_files)
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
@@ -232,7 +245,20 @@ def run_vae(cfg: Dict):
         loss_fn = functools.partial(vae_loss_mse_contour, w_contour=w_contour)
     n_clinical = dataset.clinical_dim() if use_daft else 0
 
-    train_idx, val_idx = _split_indices(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
+    inner_rule = cfg.get("checkpoint_rule", "legacy") == "inner_split"
+    if cfg.get("checkpoint_rule", "legacy") not in ("legacy", "inner_split"):
+        raise ValueError(f"checkpoint_rule must be 'legacy' or 'inner_split', got {cfg['checkpoint_rule']!r}")
+    split_rec = None
+    if inner_rule:
+        # the Phase 1b rule: the 10 % is an inner split of the maps given, and
+        # the validation images (A5) may be in neither part
+        names = dataset_names(dataset)
+        train_idx, val_idx, split_rec = inner_split(
+            names, cfg["data"].get("inner_seed", cfg["seed"]), cfg["data"].get("val_frac", 0.1),
+            cfg.get("held_out"))
+        write_inner_files(cfg["out_dir"], f"vae_{representation}", names, val_idx, train_idx)
+    else:
+        train_idx, val_idx = _split_indices(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
     train_loader = make_loader(Subset(dataset, train_idx), cfg["vae"]["batch_size"], True, device, workers)
     val_loader = make_loader(Subset(dataset, val_idx), cfg["vae"]["batch_size"], False, device, workers)
     log.info("VAE (%s): %d volumes (%s), resolution %s, %d channel(s), backbone=%s, DAFT=%s, ARD=%s, %d train / %d val",
@@ -246,7 +272,7 @@ def run_vae(cfg: Dict):
     opt = torch.optim.Adam(model.parameters(), lr=cfg["vae"]["lr"])
 
     start_epoch, best_val = 0, float("inf")
-    already_trained, resumed_from = (), None
+    already_trained, resumed_from, resumed_rule = (), None, None
     if cfg.get("resume") and os.path.exists(cfg["resume"]):
         ckpt = torch.load(cfg["resume"], map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])
@@ -254,12 +280,19 @@ def run_vae(cfg: Dict):
         start_epoch = ckpt.get("epoch", -1) + 1
         best_val = ckpt.get("best_val", float("inf"))
         already_trained = ckpt.get("trained_params", ())
+        resumed_rule = ckpt.get("checkpoint_rule")
         resumed_from = {"path": str(cfg["resume"]), "epochs_completed": start_epoch,
                         "git_commit": (ckpt.get("provenance") or {}).get("git_commit")}
         log.info("resuming from %s at epoch %d", cfg["resume"], start_epoch)
 
     epochs = cfg["vae"]["epochs"]
     prov = run_provenance(cfg, epochs, resumed_from=resumed_from)
+    selection = None
+    if inner_rule:
+        prov["inner_split"] = split_rec
+        selection = InnerSelection(cfg["out_dir"], f"vae_{representation}", split_rec,
+                                   bool(cfg.get("keep_every_epoch", False)))
+        selection.restore(resumed_rule)
     tracker = ParamChangeTracker(model, already_trained=already_trained)
     example = example_inputs(dataset, val_idx, positions=(0, 1) if use_daft else (0,), device=device)
     what = f"the {representation} VAE latent (posterior mean)"
@@ -280,10 +313,20 @@ def run_vae(cfg: Dict):
                     scaler=scaler, amp=amp)
         if epoch == start_epoch:
             check_export_reached(model, example, what)
-        va = _epoch(model, val_loader, loss_fn, beta, device, opt=None, use_daft=use_daft,
-                    prior_var=prior_var, ard_accum=None,
-                    use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
-                    scaler=scaler, amp=amp)
+        if inner_rule:
+            # the inner loss: the full objective at the final beta, the same
+            # sampled codes every epoch, training's random state untouched
+            with fixed_rng(selection.rng_seed, device):
+                va = _epoch(model, val_loader, loss_fn, cfg["vae"]["beta_max"], device, opt=None,
+                            use_daft=use_daft, prior_var=prior_var, ard_accum=None,
+                            use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
+                            scaler=scaler, amp=amp)
+            tr["inner_loss"] = va["total"]
+        else:
+            va = _epoch(model, val_loader, loss_fn, beta, device, opt=None, use_daft=use_daft,
+                        prior_var=prior_var, ard_accum=None,
+                        use_pns=use_pns, lambda_pns=lambda_pns, pns_factors=pns_factors,
+                        scaler=scaler, amp=amp)
         tr["val_total"] = va["total"]
         tr["val"] = dict(va)             # every validation term, per epoch
         if use_ard:
@@ -317,6 +360,18 @@ def run_vae(cfg: Dict):
                 "use_pns": use_pns, "lambda_pns": lambda_pns, "pns_factors": pns_factors,
                 "provenance": checkpoint_provenance(prov, epoch + 1),
                 "trained_params": sorted(tracker.trained(model))}
+        if inner_rule:
+            is_best = selection.update(epoch, va["total"])
+            ckpt["checkpoint_rule"] = selection.record()
+            torch.save(ckpt, last_path)
+            if selection.keep_every_epoch:
+                torch.save(ckpt, selection.epoch_path(epoch))
+            if is_best:
+                best_val = va["total"]
+                ckpt["best_val"] = best_val
+                torch.save(ckpt, best_path)
+            selection.write()
+            continue
         torch.save(ckpt, last_path)
         # select_after_warmup (E13a): the validation total includes beta * KL, so
         # while beta ramps up the early epochs look better than they are; with it
@@ -327,7 +382,24 @@ def run_vae(cfg: Dict):
             ckpt["best_val"] = best_val
             torch.save(ckpt, best_path)
 
-    log.info("best checkpoint at %s (val=%.4f)", best_path, best_val)
+    if inner_rule:
+        log.info("checkpoint rule: best epoch %s of %d (inner loss %.4f on %d maps) at %s",
+                 selection.record()["best_epoch"], epochs, best_val, len(val_idx), best_path)
+    else:
+        log.info("best checkpoint at %s (val=%.4f)", best_path, best_val)
+
+    if inner_rule:
+        # under the rule the model returned (and any export) is the best epoch's
+        best = torch.load(best_path, map_location=device, weights_only=False)
+        model.load_state_dict(best["state_dict"])
+        trained = set(best["trained_params"])
+        assert_export_trained(model, example, trained, what)
+        model.trained_parameter_names = frozenset(trained)
+        model.checkpoint_provenance = best["provenance"]
+        model.checkpoint_rule = selection.record()
+        if cfg.get("export"):
+            _export_latents(model, dataset, cfg, representation, use_daft, device)
+        return model, history
 
     trained = tracker.trained(model)
     assert_export_trained(model, example, trained, what)

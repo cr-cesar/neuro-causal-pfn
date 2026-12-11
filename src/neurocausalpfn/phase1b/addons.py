@@ -237,7 +237,12 @@ class LesionDeficit(Element):
         self.hidden_input = need(s, "hidden_label_input", r)       # "zero" or "zero_and_flag"
         self.split = need(s, "latent_split", r)                    # "none" or "halves"
         self.likelihood = need(s, "label_likelihood", r)           # "gaussian_exp_scale" or "squared_error"
-        self.val_label = need(s, "validation_label", r)            # "visible" or "hidden"
+        # "validation_label" no longer chooses V4's checkpoint: under the rule of
+        # 11 Dec 2026 its inner loss is its training objective, the label hidden
+        # at random at rate label_dropout (train_addon passes the training draws
+        # to posterior()). The setting is accepted for old configs; it only sets
+        # the label of a non-training forward pass, which no selection uses.
+        self.val_label = s.get("validation_label") or "hidden"
         if self.hidden_input not in ("zero", "zero_and_flag"):
             raise ValueError(f"hidden_label_input: 'zero' or 'zero_and_flag', got {self.hidden_input!r}")
         if self.split not in ("none", "halves"):
