@@ -115,6 +115,62 @@ def make_tabpfn(device: Optional[str] = None, n_estimators="auto", seed: int = 0
                                             "n_estimators": kw["n_estimators"]})
 
 
+class LoggedRegressor:
+    """``fit`` / ``predict`` of the wrapped regressor, logged like
+    ``LoggedClassifier`` (first fit prints version, model, device, width)."""
+
+    def __init__(self, name: str, model, info: dict):
+        self.name, self.model, self.info = name, model, dict(info)
+        self.n_fits = 0
+        self.fit_seconds = 0.0
+
+    def fit(self, X, y):
+        t = time.time()
+        self.model.fit(np.asarray(X, dtype=np.float32), np.asarray(y, dtype=np.float32))
+        self.fit_seconds += time.time() - t
+        self.n_fits += 1
+        if self.name not in REPORTED:
+            d = dict(self.info, d_in=int(np.shape(X)[1]), n_fit=int(len(X)))
+            REPORTED[self.name] = d
+            print(f"{self.name} {d['version']}: model={d['model']} device={d['device']} "
+                  f"d_in={d['d_in']} n_fit={d['n_fit']} ({self.fit_seconds:.1f} s)", flush=True)
+        return self
+
+    def predict(self, X):
+        return np.asarray(self.model.predict(np.asarray(X, dtype=np.float32)), dtype=float).ravel()
+
+
+def make_tabpfn_regressor(device: Optional[str] = None, n_estimators="auto", seed: int = 0) -> LoggedRegressor:
+    """TabPFN's regressor with the classifier's settings (device, ensemble
+    size incl. TABPFN_N_ESTIMATORS, seed, no pretraining limits): the final
+    stage of the secondary DR-learner (giles_replica). The DR-learner's
+    outcome models are the TabPFN classifier itself, which may be a fine-tuned
+    checkpoint; the final stage is a regression and has no fine-tuned twin."""
+    os.environ.setdefault("TABPFN_MODEL_CACHE_SIZE", "2")
+    if os.environ.get("TABPFN_MODEL_PATH"):
+        # the outcome models could use the fine-tuned classifier, but the
+        # final stage needs a regressor and the checkpoint has none
+        raise ValueError("TABPFN_MODEL_PATH is set: the DR-learner's final stage needs TabPFN's "
+                         "regressor, and a fine-tuned classifier checkpoint has no regressor; "
+                         "the outcome models alone could use it, so the DR-learner is refused")
+    from tabpfn import TabPFNRegressor
+    from tabpfn.settings import settings
+
+    dev = _device(device)
+    kw = dict(device=dev, n_estimators=n_estimators, random_state=seed, ignore_pretraining_limits=True)
+    if os.environ.get("TABPFN_N_ESTIMATORS", "").strip():
+        kw["n_estimators"] = int(os.environ["TABPFN_N_ESTIMATORS"])
+    reg = TabPFNRegressor(**kw)
+    version = settings.tabpfn.model_version
+    return LoggedRegressor("tabpfn_regressor", reg, {"version": _version("tabpfn"),
+                                                     "model": getattr(version, "value", str(version)),
+                                                     "device": dev, "n_estimators": kw["n_estimators"]})
+
+
+# classifier name -> regressor factory of the same family (DR-learner)
+REGRESSOR_PANEL = {"tabpfn": make_tabpfn_regressor}
+
+
 def make_tabpfn_ft(device: Optional[str] = None, n_estimators=None, seed: int = 0) -> LoggedClassifier:
     """Route B: TabPFN fine-tuned briefly on each slice's own training
     patients before predicting (Prior Labs' per-dataset fine-tuning; arXiv
@@ -169,11 +225,26 @@ def warm_up_fit(clf: LoggedClassifier, d: int = 4, n: int = 40, seed: int = 0) -
 
 
 def register_panel(names: Iterable[str], device: Optional[str] = None, warm_up: bool = False,
-                   seed: int = 0) -> Dict[str, LoggedClassifier]:
+                   seed: int = 0, regressors: bool = False) -> Dict[str, LoggedClassifier]:
     """Register the named panel members as replica classifiers (one instance
     each, returned by the factory on every ``_classifier`` call). With
-    ``warm_up`` each member is fitted once on toy data first."""
+    ``warm_up`` each member is fitted once on toy data first. With
+    ``regressors`` the members that have a regressor twin (``REGRESSOR_PANEL``:
+    TabPFN) also register it, for the secondary DR-learner; it is built on its
+    first use, with the same device and seed."""
     from neurocausalpfn.prior import giles_replica as gr
+
+    if regressors:
+        for name in names:
+            if name in REGRESSOR_PANEL:
+                cache: Dict[str, object] = {}
+
+                def _reg(name=name, cache=cache):
+                    if "m" not in cache:
+                        cache["m"] = REGRESSOR_PANEL[name](device=device, seed=seed)
+                    return cache["m"]
+
+                gr.register_regressor(name, _reg)
 
     made = {}
     for name in names:

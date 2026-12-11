@@ -482,6 +482,115 @@ MIN_N = 15   # prescription_processor.min_n: slices smaller than this are skippe
 
 
 # --------------------------------------------------------------------------- #
+# Doubly robust learner (secondary estimator, approved 11 Dec 2026)
+# --------------------------------------------------------------------------- #
+# The DR-learner of Kennedy (2023, Electron. J. Stat. 17:3008) is scored as an
+# extra learner, "dr", next to the one-model (S) and two-model (T) learners of
+# the same model family. It is SECONDARY: ``headline_aggregate`` and
+# ``headline_row`` never select it, and the S-learner stays the primary
+# estimator in every trial (no per-trial choice between them).
+#
+# Steps, inside one trial's training slice (the evaluation slice is never
+# touched until the last prediction):
+#   1. split the training slice into ``k_folds`` folds (KFold, shuffled, seeded);
+#   2. on each fold's complement fit mu0 on arm 0 and mu1 on arm 1 with the
+#      family's CLASSIFIER (the same one the S-learner uses; decision of 11 Dec),
+#      and take its probability of Y = 1 on the held-out fold as mu_w(x);
+#   3. pseudo-outcome, propensity KNOWN = 0.5 (randomised trial, not fitted):
+#        phi = mu1(x) - mu0(x) + (W - 0.5) / (0.5 * 0.5) * (Y - mu_W(x));
+#      each patient's phi uses only nuisance models that never saw that patient;
+#   4. final stage: ONE regressor of the out-of-fold phi on x, fitted on the whole
+#      training slice, predicts tau_hat on the evaluation slice. (Kennedy's
+#      cross-fitted variant instead fits one final model per fold and averages;
+#      the single final fit on out-of-fold phi keeps the final stage's sample
+#      equal to the S-learner's, so the two are compared at the same n, and
+#      costs one fit instead of k. The nuisance-independence the DR error bound
+#      needs holds because phi_i never depends on a model fitted on patient i.)
+# Cost per (trial, fold): 2 * k_folds classifier fits + 1 regressor fit (11 at
+# k = 5) against one classifier fit for the S-learner.
+#
+# PEHE: tau_hat enters ``score_predictions`` as p1 = tau_hat, p0 = 0. Every
+# score there uses only p1 - p0 (pehe_paper = RMSE(tau_hat, 2 y_true - 1)), so
+# the DR-learner is scored exactly like the S-learner.
+#
+# Regressors: name -> factory returning an sklearn-style regressor (fit /
+# predict), used for the FINAL stage only. The DR-learner of classifier
+# ``name`` uses that classifier for mu0 / mu1 and the regressor registered
+# under the same name for the final stage (``pfn.panel`` registers TabPFN's);
+# classifiers without one get no DR rows.
+REGRESSORS: Dict[str, Callable] = {}
+SECONDARY_LEARNERS = ("dr",)
+DR_PROPENSITY = 0.5
+
+
+def register_regressor(name: str, factory: Callable) -> None:
+    REGRESSORS[name] = factory
+
+
+def _regressor(name: str):
+    if name not in REGRESSORS:
+        raise ValueError(f"no regressor registered for {name!r}")
+    return REGRESSORS[name]()
+
+
+def _fit_predict_regressor(X, y, Xte, name, fallback: float) -> np.ndarray:
+    """Predictions of one regressor; a constant when y is constant, and
+    ``fallback`` when there is nothing to fit on."""
+    y = np.asarray(y, dtype=float)
+    if len(y) == 0:
+        return np.full(len(Xte), float(fallback))
+    if np.all(y == y[0]):
+        return np.full(len(Xte), float(y[0]))
+    m = _regressor(name)
+    m.fit(X, y)
+    return np.asarray(m.predict(Xte), dtype=float).ravel()
+
+
+def _fit_predict_arm(X, y, Xte, name, fallback: float) -> np.ndarray:
+    """mu_w(x) = P(Y = 1 | x, arm w) from the family's classifier (the
+    S-learner's); a constant when the arm has one outcome class, and
+    ``fallback`` when the arm is empty."""
+    y = np.asarray(y)
+    if len(y) == 0:
+        return np.full(len(Xte), float(fallback))
+    if len(set(y.tolist())) <= 1:
+        return np.full(len(Xte), float(y[0]))
+    m = _classifier(name)
+    m.fit(X, y)
+    return np.asarray(m.predict_proba(Xte)[:, 1], dtype=float)
+
+
+def dr_pseudo_outcome(W, Y, mu0, mu1, e: float = DR_PROPENSITY) -> np.ndarray:
+    """phi = mu1 - mu0 + (W - e) / (e (1 - e)) * (Y - mu_W), propensity e known."""
+    W, Y = np.asarray(W, dtype=float), np.asarray(Y, dtype=float)
+    mu_w = np.where(W == 1, mu1, mu0)
+    return mu1 - mu0 + (W - e) / (e * (1.0 - e)) * (Y - mu_w)
+
+
+def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
+                    return_phi: bool = False):
+    """DR-learner effect on ``Xte``: returns (tau_hat, zeros) so that p1 - p0 =
+    tau_hat (and the out-of-fold phi when ``return_phi``)."""
+    from sklearn.model_selection import KFold
+
+    W, Y = np.asarray(W).astype(int), np.asarray(Y, dtype=float)
+    n = len(Y)
+    k = int(min(k_folds, n))
+    if k < 2:
+        raise ValueError(f"DR-learner needs at least 2 folds, got {k}")
+    phi = np.empty(n)
+    for fit_idx, held in KFold(n_splits=k, shuffle=True, random_state=seed).split(np.arange(n)):
+        Xf, Wf, Yf = Xtr[fit_idx], W[fit_idx], Y[fit_idx]
+        fallback = float(Yf.mean())
+        mu1 = _fit_predict_arm(Xf[Wf == 1], Yf[Wf == 1].astype(int), Xtr[held], name, fallback)
+        mu0 = _fit_predict_arm(Xf[Wf == 0], Yf[Wf == 0].astype(int), Xtr[held], name, fallback)
+        phi[held] = dr_pseudo_outcome(W[held], Y[held], mu0, mu1)
+    tau_hat = _fit_predict_regressor(Xtr, phi, Xte, name, 0.0)
+    out = (tau_hat, np.zeros(len(Xte)))
+    return out + (phi,) if return_phi else out
+
+
+# --------------------------------------------------------------------------- #
 # In-context estimators (Phase 2): scored inside the same replica
 # --------------------------------------------------------------------------- #
 # name -> fn(Xtr, W, Y, Xte) -> (p1, p0). An in-context estimator takes the
@@ -657,7 +766,8 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             classifiers: Sequence[str] = ("logistic_regression", "extra_trees"),
                             learners: Sequence[str] = ("one", "two"),
                             collect_sims: Optional[list] = None,
-                            folds: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None):
+                            folds: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
+                            dr_folds: int = 5, dr_seed: int = 0):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -680,10 +790,21 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
 
     ``folds`` overrides the default image-level KFold with an explicit list of
     (train_idx, test_idx) pairs, e.g. from :func:`group_folds`.
+
+    ``learners`` may include ``"dr"``: the secondary DR-learner (see
+    ``_fit_predict_dr``: the classifier's probabilities as outcome models, a
+    regressor as final stage) for every classifier with a registered regressor,
+    cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``. Its rows have
+    ``analysis = "secondary"`` and never enter the headline selection. It
+    assumes the randomised allocation (propensity 0.5), so it is refused for a
+    scenario with allocation bias.
     """
     import pandas as pd
 
     deficits = list(deficits) if deficits is not None else list(range(1, 17))
+    if "dr" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
+        raise ValueError("the DR-learner uses the known propensity 0.5 of a randomised trial; "
+                         f"scenario has BIAS = {scenario.get('BIAS')}")
     results = []
     n = len(labels_df)
     if folds is None:
@@ -726,14 +847,19 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
             for cname in classifiers:
                 in_context = cname in ESTIMATORS
                 for learner in (("in_context",) if in_context else learners):
+                    if learner == "dr" and cname not in REGRESSORS:
+                        continue                    # no final-stage regressor of this family
                     if in_context:
                         p1, p0 = ESTIMATORS[cname](Xtr, W, Y, Xte)
                         p1, p0 = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
+                    elif learner == "dr":
+                        p1, p0 = _fit_predict_dr(Xtr, W, Y, Xte, cname, dr_folds, dr_seed)
                     else:
                         fit = _fit_predict_one_model if learner == "one" else _fit_predict_two_model
                         p1, p0 = fit(Xtr, W, Y, Xte, cname)
                     row = {"deficit": name, "fold": k, "classifier": cname,
                            "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
+                           "analysis": "secondary" if learner in SECONDARY_LEARNERS else "primary",
                            **scenario, **score_predictions(p1, p0, true_ITE),
                            **effect_decomposition(p1, p0, true_ITE)}
                     if strata_te is not None:
@@ -753,6 +879,14 @@ def _deficit_ci(best) -> Dict[str, float]:
             "n_deficits": int(len(best))}
 
 
+def primary_rows(results):
+    """The rows that may be selected for a headline: every learner except the
+    secondary ones (results written before the DR-learner have none)."""
+    if len(results) and "learner" in results.columns:
+        return results[~results["learner"].isin(SECONDARY_LEARNERS)]
+    return results
+
+
 def headline_aggregate(results) -> Dict[str, float]:
     """The paper's aggregation (its supplementary tables report one global
     configuration, e.g. "VAE 50 / logistic regression / two-model"): pick the
@@ -761,7 +895,11 @@ def headline_aggregate(results) -> Dict[str, float]:
 
     Also returns ``pehe_per_deficit_best`` — letting each deficit pick its own
     best cell — as a diagnostic; it is optimistic by selection and must not be
-    compared against the published numbers."""
+    compared against the published numbers.
+
+    Secondary learners (the DR-learner) are left out: they never compete for
+    the headline cell."""
+    results = primary_rows(results)
     if len(results) == 0:
         # no deficit reached MIN_N susceptible lesions (small cohorts / smokes)
         return {"pehe_mean": float("nan"), "ci_low": float("nan"),
@@ -785,6 +923,7 @@ def headline_row(results) -> Dict[str, float]:
     the companion metrics — balanced accuracy (the paper's other calibration
     anchor), the code-convention pehe-xor, and the Methods-convention
     pehe-paper, which is the externally comparable number."""
+    results = primary_rows(results)
     agg = headline_aggregate(results)
     if agg["classifier"]:
         cfg = results[(results["classifier"] == agg["classifier"]) &
