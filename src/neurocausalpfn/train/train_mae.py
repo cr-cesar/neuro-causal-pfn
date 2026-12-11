@@ -172,7 +172,8 @@ def run_mae(cfg: Dict):
         write_inner_files(cfg["out_dir"], "mae", names, va_idx, tr_idx)
     else:
         tr_idx, va_idx = _split(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
-    train_loader = make_loader(Subset(dataset, tr_idx), cfg["train"]["batch_size"], True, device, workers)
+    train_loader = make_loader(Subset(dataset, tr_idx), cfg["train"]["batch_size"], True, device, workers,
+                               drop_single_last=(keep == "best"))   # Phase 1b (V9): no batch of one
     val_loader = make_loader(Subset(dataset, va_idx), cfg["train"]["batch_size"], False, device, workers)
     log.info("masking blocks %s, loss %s, checkpoint kept: %s epoch", list(m["block"]), loss_name, keep)
     log.info("Hi-End MAE (Arm D): %d images (%s, input %s), resolution %s, patch %d, grid %s, mask_ratio %.2f, "

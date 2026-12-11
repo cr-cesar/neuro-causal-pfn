@@ -116,3 +116,13 @@ def test_registry_entry():
     assert spec.kind == "mae_pca" and m["block"] == [1, 1, 1] and m["loss"] == "mse"
     assert m["epochs"] == 32 and m["keep"] == "best" and m["input"] == "disconnectome"
     assert m["pooling"] == "flatten" and m["latent_projection"] is False and m["pca_components"] == 50
+
+
+def test_v9_training_drops_a_last_batch_of_one(tmp_path):
+    """11 training images at batch 5 (12 maps, 1 inner): trains without a
+    batch of one; the inner map is still scored."""
+    cfg = _cfg(str(tmp_path / "v9b1"), epochs=1, batch_size=5)
+    cfg["data"].update({"n_synth": 12, "val_frac": 0.1})
+    model, hist = run_mae(cfg)
+    assert model.checkpoint_rule["inner_split"]["n_train"] == 11
+    assert model.checkpoint_rule["inner_split"]["n_inner"] == 1 and np.isfinite(hist[0]["val"])

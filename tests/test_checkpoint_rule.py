@@ -180,3 +180,62 @@ def test_trainer_refuses_a_validation_image_among_its_maps(cohort, tmp_path):
     one = sorted(os.listdir(os.path.join(root, "disconnectomes")))[3]
     with pytest.raises(HeldOutInSplitError):
         run_predict(_predict_cfg(root, str(tmp_path), held_out={"n": 1, "files": [one]}))
+
+
+# --------------------------------------------------------------------------- #
+# No training batch of one image (batch normalisation), every map still scored
+# --------------------------------------------------------------------------- #
+def test_training_never_feeds_a_batch_of_one_and_inner_and_encoding_see_every_map(tmp_path):
+    """12 maps, 10 % inner = 1 map, 11 training maps at batch 5: the last
+    training batch would hold one image. Each Phase 1b trainer trains without
+    error (that batch is dropped), the inner pass scores its single map in
+    eval mode, and encoding in eval mode sees all 12 maps, batch of one included."""
+    from neurocausalpfn.phase1b.train_addon import full_config as addon_cfg, run_addon
+    from neurocausalpfn.phase1b.train_predict import run_predict
+    from neurocausalpfn.train.train_vae import full_config as vae_cfg, run_vae
+    from neurocausalpfn.utils.runtime import make_loader
+    from tests.phase1b_synth import CHANNELS, SHAPE, write_cohort
+
+    root, _ = write_cohort(str(tmp_path / "c"), n=12, missing_nihss=())
+    dis = os.path.join(root, "disconnectomes")
+
+    # the guard itself: dropped only in training, only when the remainder is 1
+    ds = torch.utils.data.TensorDataset(torch.zeros(11, 1))
+    assert [len(b[0]) for b in make_loader(ds, 5, True, "cpu", drop_single_last=True)] == [5, 5]
+    assert [len(b[0]) for b in make_loader(ds, 5, False, "cpu")] == [5, 5, 1]
+    assert len(list(make_loader(torch.utils.data.TensorDataset(torch.zeros(12, 1)), 5, True, "cpu",
+                                drop_single_last=True))) == 3
+
+    a = addon_cfg()
+    a.update({"seed": 0, "out_dir": str(tmp_path / "addon"), "device": "cpu", "amp": False,
+              "num_workers": 0, "run": "test-none"})
+    a["data"].update({"disconnectome_root": dis, "resolution": list(SHAPE), "val_frac": 0.1})
+    a["vae"].update({"channels": list(CHANNELS), "batch_size": 5, "epochs": 1, "zdim": 6})
+    model, hist = run_addon(a)
+    split = model.checkpoint_provenance["inner_split"]
+    assert split["n_train"] == 11 and split["n_inner"] == 1
+    assert np.isfinite(hist[0]["inner_loss"])
+
+    v = vae_cfg()
+    v.update({"seed": 0, "out_dir": str(tmp_path / "v1"), "representation": "disconnectome",
+              "export": False, "device": "cpu", "amp": False, "num_workers": 0,
+              "checkpoint_rule": "inner_split"})
+    v["data"].update({"root": dis, "n_synth": 0, "resolution": list(SHAPE), "val_frac": 0.1})
+    v["vae"].update({"zdim": 6, "channels": list(CHANNELS), "batch_size": 5, "epochs": 1,
+                     "backbone": "resnet", "disco_contour": 1.0})
+    vm, vh = run_vae(v)
+    assert vm.checkpoint_rule["inner_split"]["n_inner"] == 1 and np.isfinite(vh[0]["inner_loss"])
+
+    p = _predict_cfg(root, str(tmp_path / "v6"))
+    p["data"]["val_frac"] = 0.1
+    p["train"].update({"batch_size": 5, "epochs": 1})
+    pm, _ = run_predict(p)
+    assert pm.checkpoint_rule["inner_split"]["n_train"] == 11
+
+    # encoding in eval mode: every map, the last batch of one included
+    from neurocausalpfn.data.nifti_dataset import LesionMaskDataset
+    full = LesionMaskDataset(root=dis, in_shape=tuple(SHAPE), n_synth=0, seed=0, binarize=False)
+    model.eval()
+    with torch.no_grad():
+        codes = [model.encode_z(x) for x in torch.utils.data.DataLoader(full, batch_size=11)]
+    assert [len(c) for c in codes] == [11, 1] and all(torch.isfinite(c).all() for c in codes)

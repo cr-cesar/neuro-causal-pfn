@@ -204,7 +204,8 @@ def run_addon(cfg: Dict):
     model = model.to(device)
     dataset = ExtrasView(base, extras, el.extra_keys)
     keys = el.extra_keys
-    train_loader = make_loader(Subset(dataset, train_idx), v["batch_size"], True, device, workers)
+    train_loader = make_loader(Subset(dataset, train_idx), v["batch_size"], True, device, workers,
+                               drop_single_last=True)      # never a batch of one in training
     val_loader = make_loader(Subset(dataset, val_idx), v["batch_size"], False, device, workers)
     log.info("%s (E1-bin + %s): %d maps, %d train / %d inner (checkpoint rule), resolution %s",
              run, el.name, len(base), len(train_idx), len(val_idx), in_shape)

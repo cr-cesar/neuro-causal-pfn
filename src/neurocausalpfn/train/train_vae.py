@@ -259,7 +259,9 @@ def run_vae(cfg: Dict):
         write_inner_files(cfg["out_dir"], f"vae_{representation}", names, val_idx, train_idx)
     else:
         train_idx, val_idx = _split_indices(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
-    train_loader = make_loader(Subset(dataset, train_idx), cfg["vae"]["batch_size"], True, device, workers)
+    # Phase 1b (the rule's runs): a last training batch of one image is dropped
+    train_loader = make_loader(Subset(dataset, train_idx), cfg["vae"]["batch_size"], True, device, workers,
+                               drop_single_last=inner_rule)
     val_loader = make_loader(Subset(dataset, val_idx), cfg["vae"]["batch_size"], False, device, workers)
     log.info("VAE (%s): %d volumes (%s), resolution %s, %d channel(s), backbone=%s, DAFT=%s, ARD=%s, %d train / %d val",
              representation, len(dataset), "synthetic" if dataset.synthetic else "real",
