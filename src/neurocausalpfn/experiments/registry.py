@@ -90,6 +90,10 @@ TIER_GATES: Dict[str, Gate] = {
                "root-PEHE (0.349)."),
 }
 
+# V11a/V11b read their networks from the groups drawn by phase1b.v11_groups
+# (relative to the repository root; equal to v11_groups.DEFAULT_GROUPS_FILE).
+V11_GROUPS_FILE = "configs/phase1b/v11_groups.json"
+
 # Reference baselines available without any VAE training (section 13, "Baseline").
 GILES_BASELINES = {
     "vae50_root_pehe": 0.349,   # the Tier-4 stop/go reference (Giles VAE-50, disconnectome)
@@ -524,9 +528,12 @@ REGISTRY: List[Experiment] = [
                 "0.001 and 0.999 (the drafted head); 'coverage' mode only; 32 epochs.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "coverage", "epochs": 32,
-                "settings": {"train_networks": None}},
+                "settings": {"train_networks": "groups_file", "groups_run": "V11a",
+                             "groups_file": V11_GROUPS_FILE}},
         notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed). Needs the "
-              "trial atlas folder (--atlas-dir).",
+              "trial atlas folder (--atlas-dir). Its networks are group A of the groups file "
+              "(phase1b.v11_groups, rule approved 11 Dec 2026, seed 667738721), drawn after the "
+              "overlap table and seed were posted; refuses until that file exists.",
     ),
     Experiment(
         eid="V11b", arm="Phase1b", title="Coverage head on network group B (amendment A3)",
@@ -535,8 +542,10 @@ REGISTRY: List[Experiment] = [
         variant="as V11a, the groups swapped.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "coverage", "epochs": 32,
-                "settings": {"train_networks": None}},
-        notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed).",
+                "settings": {"train_networks": "groups_file", "groups_run": "V11b",
+                             "groups_file": V11_GROUPS_FILE}},
+        notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed). Its networks "
+              "are group B of the same groups file (V11a's held-out group).",
     ),
     Experiment(
         eid="E12", arm="CausalPFN", title="Training curriculum",

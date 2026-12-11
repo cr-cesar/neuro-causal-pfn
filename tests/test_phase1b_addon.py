@@ -177,7 +177,10 @@ def test_open_choices_are_refused(tmp_path):
 
     for eid in ("V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"):
         p = get_experiment(eid).params
-        el = make_element(p["element"], p["settings"], eid)
+        settings = dict(p["settings"])
+        if eid.startswith("V11"):        # the groups are not drawn (no groups file): refused
+            settings["groups_file"] = str(tmp_path / "no_groups.json")
+        el = make_element(p["element"], settings, eid)
         vae = ConvVAE3D(1, zdim=4, in_shape=SHAPE, channels=tuple(CHANNELS), backbone="resnet")
         with pytest.raises(OpenChoiceError):
             el.setup(vae, SHAPE, 4, tuple(CHANNELS), "resnet")
