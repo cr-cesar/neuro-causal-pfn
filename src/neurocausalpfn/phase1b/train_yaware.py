@@ -27,7 +27,10 @@ pilot (the design computes w in the pilot and keeps it for the other folds).
 
 Both runs: labels from a required file (columns id, nihss, age), training only
 on the maps that have both, standardised with the training split; 32 epochs;
-the best-validation checkpoint on the run's own objective; the exported code
+the checkpoint chosen by the Phase 1b rule (``utils.checkpoint_rule``): the
+epoch with the lowest objective (y-aware term, plus V8's weighted rebuild) on
+a 10 % inner split of the maps it trains on, drawn before training from the
+recorded seed, scored in eval mode on fixed batches; the exported code
 is the disconnectome encoder's 50 outputs (``export_latent``), checked to be
 trained; every term logged per epoch.
 """
@@ -39,6 +42,7 @@ import torch.nn as nn
 from torch.utils.data import Subset
 
 from ..data.nifti_dataset import MissingLabelError
+from ..utils.checkpoint_rule import InnerSelection, fixed_rng, inner_split, write_inner_files
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler, optim_step,
@@ -50,7 +54,7 @@ from ..vae.conv3d_vae import Decoder3D
 from ..vae.losses import contour_loss, mse_recon_loss
 from .common import (E1BIN_BACKBONE, E1BIN_CHANNELS, BestCheckpoint, FlatEncoder,
                      mean_parts, write_history)
-from .data import Phase1bMaps, list_maps, loader, split_indices
+from .data import Phase1bMaps, list_maps, loader, map_names
 from .labels import Standardiser, image_id, labelled_ids, load_label_table
 from .yaware import yaware_loss
 
@@ -155,7 +159,10 @@ def run_yaware(cfg: Dict):
     scaler = make_grad_scaler(amp)
     in_shape = tuple(cfg["data"]["resolution"])
     ids, raw, counts = _labelled(cfg)
-    tr_idx, va_idx = split_indices(len(ids), cfg["data"].get("val_frac", 0.1), cfg["seed"])
+    # the checkpoint rule's inner split, over the maps this encoder trains on
+    names = map_names(cfg["data"]["disconnectome_root"], ids)
+    tr_idx, va_idx, split_rec = inner_split(names, cfg["data"].get("inner_seed", cfg["seed"]),
+                                            cfg["data"].get("val_frac", 0.1), cfg.get("held_out"))
     std = Standardiser.fit(raw[tr_idx], cfg["label_columns"])
     dataset = Phase1bMaps(cfg["data"]["disconnectome_root"], in_shape,
                           lesion_root=cfg["data"]["lesion_root"], ids=ids, labels=std.transform(raw))
@@ -188,7 +195,10 @@ def run_yaware(cfg: Dict):
     prov["term_weights"] = weights
     tracker = ParamChangeTracker(model)
     example = (torch.stack([dataset[int(i)][0] for i in va_idx[:2]]).to(device),)
-    keeper = BestCheckpoint(cfg["out_dir"], name, prov)
+    prov["inner_split"] = split_rec
+    write_inner_files(cfg["out_dir"], name, names, va_idx, tr_idx)
+    selection = InnerSelection(cfg["out_dir"], name, split_rec, bool(cfg.get("keep_every_epoch", False)))
+    keeper = BestCheckpoint(cfg["out_dir"], name, prov, selection)
     history = []
 
     def run_epoch(loader_, train):
@@ -214,7 +224,8 @@ def run_yaware(cfg: Dict):
         tr = run_epoch(train_loader, True)
         if epoch == 0:
             check_export_reached(model, example, f"the {name} disconnectome code")
-        va = run_epoch(val_loader, False)
+        with fixed_rng(selection.rng_seed, device):      # the inner loss, same draws every epoch
+            va = run_epoch(val_loader, False)
         history.append(dict(tr, epoch=epoch + 1, val=va, rebuild_weight=w))
         write_history(cfg["out_dir"], name, history)
         log.info("epoch %d/%d  train=%.4f (y-aware %.4f)  val=%.4f", epoch + 1, epochs,

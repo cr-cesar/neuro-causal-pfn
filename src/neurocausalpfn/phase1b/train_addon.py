@@ -5,10 +5,23 @@ Sections 5, 8.2, 8.3, 9.1; elements in ``phase1b.addons``).
 The base is E1-bin exactly as ``train.train_vae.run_vae`` trains it for V1
 (registry E13a): the same dataset class, split, loaders, model, optimiser,
 beta warm-up, loss terms (squared error + BCE + soft Dice on the map cut at
-0.5 + beta KL / N) and checkpoint rule (the lowest validation total among
-the epochs at full beta), in the same order of random draws. With no
-element the trainer reproduces V1's training bit for bit (a test checks
-it), so a twin pair differs only in its element.
+0.5 + beta KL / N) and checkpoint rule, in the same order of random draws.
+With no element the trainer reproduces V1's training bit for bit (a test
+checks it), so a twin pair differs only in its element.
+
+The checkpoint rule (approved 11 Dec 2026, ``utils.checkpoint_rule``): the
+maps given are split 90 / 10 before training from the recorded seed
+``data.inner_seed`` (default: the run's seed), and no image held out under
+amendment A5 may be among them; the encoder trains on the 90 %. After every
+epoch the run's full objective (base terms at the final beta, plus the added
+term with its frozen weight) is computed on the 10 % in eval mode, with the
+random draws fixed for the run so every epoch is scored on the same draws;
+the element's own training draws are kept (V4 hides the label at random at
+its training rate, as its objective does). The exported checkpoint is the
+epoch with the lowest inner loss; every epoch is eligible. The split's seed,
+sizes and file-list sha1, the per-epoch inner losses and the best epoch go
+into every checkpoint and into ``checkpoint_rule_addon.json``;
+``keep_every_epoch`` also saves each epoch's state.
 
 The added term's weight follows the 1 : 1 rule of Section 8.2: with
 ``term_weight = "init"`` it is set, before any update, so that the term's
@@ -21,8 +34,9 @@ Labels come from a required file (``label_csv``: id plus the element's
 columns), never drawn at random; maps without a label get no label term.
 Every checkpoint (best and last) carries the commit, the epochs, the label
 file's md5, the held-out images (amendment A5, when the caller sets
-``held_out``), the element's label state and the term weights; every loss
-term is logged per epoch, train and validation.
+``held_out``), the element's label state, the term weights and the
+checkpoint rule's record; every loss term is logged per epoch, train and
+inner split (the history's ``val`` entry is the inner split's).
 """
 import os
 from typing import Dict
@@ -33,7 +47,8 @@ import torch.nn as nn
 from torch.utils.data import Dataset, Subset
 
 from ..data.nifti_dataset import LesionMaskDataset
-from ..train.train_vae import _split_indices
+from ..utils.checkpoint_rule import (InnerSelection, dataset_names, fixed_rng, inner_split,
+                                     write_inner_files)
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler, make_loader,
@@ -64,6 +79,7 @@ def full_config() -> Dict:
         "element": {"kind": "none", "settings": {}},
         "term_weight": "init",
         "init_batches": 10,
+        "keep_every_epoch": False,
         "device": "auto",
         "amp": True,
         "num_workers": 4,
@@ -173,7 +189,9 @@ def run_addon(cfg: Dict):
                              n_synth=0, seed=cfg["seed"], binarize=False)
     if base.synthetic:
         raise FileNotFoundError(f"no disconnectome maps under {cfg['data']['disconnectome_root']!r}")
-    train_idx, val_idx = _split_indices(len(base), cfg["data"].get("val_frac", 0.1), cfg["seed"])
+    names = dataset_names(base)
+    train_idx, val_idx, split_rec = inner_split(names, cfg["data"].get("inner_seed", cfg["seed"]),
+                                                cfg["data"].get("val_frac", 0.1), cfg.get("held_out"))
 
     model = AddonModel(ConvVAE3D(in_channels=1, zdim=v["zdim"], in_shape=in_shape,
                                  channels=tuple(v["channels"]), backbone=v["backbone"]),
@@ -186,9 +204,10 @@ def run_addon(cfg: Dict):
     model = model.to(device)
     dataset = ExtrasView(base, extras, el.extra_keys)
     keys = el.extra_keys
-    train_loader = make_loader(Subset(dataset, train_idx), v["batch_size"], True, device, workers)
+    train_loader = make_loader(Subset(dataset, train_idx), v["batch_size"], True, device, workers,
+                               drop_single_last=True)      # never a batch of one in training
     val_loader = make_loader(Subset(dataset, val_idx), v["batch_size"], False, device, workers)
-    log.info("%s (E1-bin + %s): %d maps, %d train / %d val, resolution %s",
+    log.info("%s (E1-bin + %s): %d maps, %d train / %d inner (checkpoint rule), resolution %s",
              run, el.name, len(base), len(train_idx), len(val_idx), in_shape)
     log_runtime(f"{run} add-on", device, amp)
 
@@ -212,6 +231,7 @@ def run_addon(cfg: Dict):
     prov = run_provenance(dict(cfg, outcome_csv=cfg.get("label_csv")), epochs)
     prov["element"] = {"kind": el.name, "settings": dict(el.settings), "labels": el.state()}
     prov["term_weights"] = weights
+    prov["inner_split"] = split_rec
     tracker = ParamChangeTracker(model)
     enc_keys = el.encode_keys
 
@@ -230,15 +250,20 @@ def run_addon(cfg: Dict):
     best_path = os.path.join(cfg["out_dir"], "addon.pt")
     last_path = os.path.join(cfg["out_dir"], "addon_last.pt")
     best_val, best_epoch, history = float("inf"), None, []
+    write_inner_files(cfg["out_dir"], "addon", names, val_idx, train_idx)
+    selection = InnerSelection(cfg["out_dir"], "addon", split_rec, bool(cfg.get("keep_every_epoch", False)))
 
-    def run_epoch(loader, train, beta):
+    def run_epoch(loader, train, beta, draws=None):
+        """``draws``: the element's training-time random draws (V4's hidden
+        label); the inner loss keeps them, as they are part of the objective."""
+        draws = train if draws is None else draws
         model.train(train)
         sums, n_total, term_sum, term_n = {}, 0, {}, 0.0
         torch.set_grad_enabled(train)
         for items in loader:
             x, ex = _batch(items, keys, device)
             with autocast_ctx(device, amp):
-                total, rec, term, tparts, parts, z = _forward(model, x, ex, beta, w_contour, train)
+                total, rec, term, tparts, parts, z = _forward(model, x, ex, beta, w_contour, draws)
                 if term is not None:
                     total = total + w * term
             if train:
@@ -271,28 +296,37 @@ def run_addon(cfg: Dict):
         tr = run_epoch(train_loader, True, beta)
         if epoch == 0:
             check_export_reached(model, ex_inputs, what)
-        va = run_epoch(val_loader, False, beta)
-        history.append(dict(tr, epoch=epoch + 1, val=va, term_weight=w))
+        # the inner loss: the full objective at the final beta, eval mode, the
+        # same random draws every epoch, training's random state untouched
+        with fixed_rng(selection.rng_seed, device):
+            va = run_epoch(val_loader, False, v["beta_max"], draws=True)
+        history.append(dict(tr, epoch=epoch + 1, val=va, inner_loss=va["total"], term_weight=w))
         write_history(cfg["out_dir"], "addon", history)
-        log.info("epoch %d/%d  beta=%.2f  rec=%.4f  kl=%.3f  train=%.4f  val=%.4f%s", epoch + 1, epochs,
+        log.info("epoch %d/%d  beta=%.2f  rec=%.4f  kl=%.3f  train=%.4f  inner=%.4f%s", epoch + 1, epochs,
                  beta, tr["rec"], tr["kl"], tr["total"], va["total"],
                  f"  term={tr.get('term_weighted', 0):.4f}" if el.has_term else "")
+        is_best = selection.update(epoch, va["total"])
         ckpt = {"epoch": epoch, "state_dict": model.state_dict(), "cfg": cfg, "best_val": best_val,
                 "element": prov["element"], "term_weights": weights,
                 "provenance": checkpoint_provenance(prov, epoch + 1),
+                "checkpoint_rule": selection.record(),
                 "trained_params": sorted(tracker.trained(model))}
         torch.save(ckpt, last_path)
-        warm = not v.get("select_after_warmup", True) or epoch + 1 >= warmup_epochs
-        if warm and va["total"] < best_val:
+        if selection.keep_every_epoch:
+            torch.save(ckpt, selection.epoch_path(epoch))
+        if is_best:
             best_val, best_epoch = va["total"], epoch
             ckpt["best_val"] = best_val
             torch.save(ckpt, best_path)
+        selection.write()
 
     ck = torch.load(best_path, map_location=device, weights_only=False)
     model.load_state_dict(ck["state_dict"])
     model.trained_parameter_names = frozenset(ck["trained_params"])
     model.checkpoint_provenance = ck["provenance"]
-    log.info("best checkpoint: epoch %d (val %.4f) at %s", best_epoch + 1, best_val, best_path)
+    model.checkpoint_rule = selection.record()
+    log.info("checkpoint rule: best epoch %d of %d (inner loss %.4f on %d maps) at %s",
+             best_epoch + 1, epochs, best_val, len(val_idx), best_path)
     assert_export_trained(model, ex_inputs, model.trained_parameter_names, what)
     model.label_table = table
     return model, history

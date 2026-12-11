@@ -64,12 +64,14 @@ def _cfg(root, tmp, kind, settings, label="labels.csv", epochs=2):
 
 
 def test_no_element_reproduces_v1_bit_for_bit(cohort, tmp_path):
-    """The add-on trainer without an element is E1-bin as run_vae trains V1."""
+    """The add-on trainer without an element is E1-bin as run_vae trains V1
+    (V1 under the Phase 1b checkpoint rule, as the registry pins it)."""
     from neurocausalpfn.train.train_vae import full_config as vae_cfg, run_vae
 
     v = vae_cfg()
     v.update({"seed": 0, "out_dir": str(tmp_path / "v1"), "representation": "disconnectome",
-              "export": False, "device": "cpu", "amp": False, "num_workers": 0})
+              "export": False, "device": "cpu", "amp": False, "num_workers": 0,
+              "checkpoint_rule": "inner_split"})
     v["data"].update({"root": os.path.join(cohort, "disconnectomes"), "n_synth": 0,
                       "resolution": list(SHAPE), "val_frac": 0.25})
     v["vae"].update({"zdim": 6, "channels": list(CHANNELS), "batch_size": 3, "epochs": 3,
@@ -82,6 +84,11 @@ def test_no_element_reproduces_v1_bit_for_bit(cohort, tmp_path):
     assert set("vae." + k for k in a) == set(b)
     for k, t in a.items():
         assert torch.equal(t, b["vae." + k]), k
+    # and the same checkpoint chosen by the same rule
+    ra = torch.load(tmp_path / "v1" / "vae_disconnectome.pt", weights_only=False)["checkpoint_rule"]
+    rb = torch.load(tmp_path / "addon" / "addon.pt", weights_only=False)["checkpoint_rule"]
+    assert ra["inner_split"] == rb["inner_split"] and ra["best_epoch"] == rb["best_epoch"]
+    assert ra["inner_losses"] == pytest.approx(rb["inner_losses"], rel=1e-6)
 
 
 @pytest.mark.parametrize("kind,key,label", [
@@ -100,6 +107,10 @@ def test_each_element_trains_exports_and_records(cohort, tmp_path, kind, key, la
     prov = ck["provenance"]
     assert prov["epochs_planned"] == 2 and "git_commit" in prov
     assert prov["held_out"]["n"] == 2                                        # amendment A5
+    # the checkpoint rule: the lowest inner loss, the split recorded and checked
+    rule = model.checkpoint_rule
+    assert rule["best_epoch"] == int(np.argmin([h["inner_loss"] for h in hist])) + 1 == ck["epoch"] + 1
+    assert prov["inner_split"]["held_out_checked"] is True and prov["inner_split"]["seed"] == 0
     el = model.element
     if el.has_term:
         tw = ck["term_weights"]                                              # the 1 : 1 rule

@@ -60,6 +60,14 @@ class Phase1bMaps(Dataset):
         return tuple(out)
 
 
+def map_names(root: str, ids: Sequence[str]) -> List[str]:
+    """The file names of the disconnectome maps of ``ids``, in that order."""
+    import os
+
+    names = {image_id(p): os.path.basename(p) for p in list_maps(root)}
+    return [names[k] for k in ids]
+
+
 def split_indices(n: int, val_frac: float, seed: int):
     """Train/validation split of ``n`` images (the VAE trainer's rule)."""
     idx = np.random.default_rng(seed).permutation(n)

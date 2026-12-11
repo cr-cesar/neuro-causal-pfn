@@ -361,12 +361,14 @@ REGISTRY: List[Experiment] = [
         baseline="E1 (disconnectome VAE, MSE on the sigmoid, 50 latents, N(0,I) prior)",
         variant="E1's disconnectome VAE with a contour term of weight 1 on the map "
                 "binarised at 0.5 (the map the trials count coverage on), the "
-                "best checkpoint chosen only once beta has reached 1; "
+                "best checkpoint chosen by the Phase 1b rule (lowest full objective "
+                "on a 10 % inner split of its own training maps, 11 Dec 2026); "
                 "disconnectome channel only.",
         tiers=("T4",), entry="vae",
         params={"representation": "lesion", "backbone": "resnet",
                 "w_dice": 0.0, "fusion_mode": "disconnectome", "zdim": 50,
-                "use_ard": False, "disco_contour": 1.0, "select_after_warmup": True},
+                "use_ard": False, "disco_contour": 1.0, "select_after_warmup": True,
+                "checkpoint_rule": "inner_split"},
         notes="Ported unchanged from audit-brief9 (cc83a62, 2 Nov). The dissertation's "
               "E1-bin and Phase 1b's V1 (run it with the published 32-epoch budget). "
               "Trial-informed: the 0.5 cut defines coverage. Uses no atlas and no "
@@ -472,7 +474,7 @@ REGISTRY: List[Experiment] = [
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "dlm", "epochs": 32,
                 "settings": {"label_dropout": None, "hidden_label_input": None, "latent_split": None,
-                             "label_likelihood": None, "validation_label": None}},
+                             "label_likelihood": None}},
         notes="Design document of 8 Dec 2026, Sections 5.4.3, 9.1; amendment A6 (signed).",
     ),
     Experiment(

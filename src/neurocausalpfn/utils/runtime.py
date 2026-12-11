@@ -58,14 +58,22 @@ def optim_step(loss, opt, scaler, params=None, grad_clip=None):
     scaler.update()
 
 
-def make_loader(dataset, batch_size, shuffle, device, num_workers: int = 0):
+def make_loader(dataset, batch_size, shuffle, device, num_workers: int = 0,
+                drop_single_last: bool = False):
     """DataLoader with V100-friendly settings: pinned memory and worker
-    processes on CUDA, plain single-process loading on CPU."""
+    processes on CUDA, plain single-process loading on CPU.
+
+    ``drop_single_last`` (Phase 1b training loaders only): when the last batch
+    would hold a single image, drop it, since batch normalisation cannot train
+    on one image. At most one map per epoch is skipped, and a different one
+    each epoch because the order is reshuffled. Inner-split and encoding
+    loaders never set it (they run in eval mode, where a batch of one is safe)."""
     pin = str(device).startswith("cuda")
     workers = int(num_workers) if pin else 0
+    drop = bool(drop_single_last) and len(dataset) % int(batch_size) == 1
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle,
                       num_workers=workers, pin_memory=pin,
-                      persistent_workers=workers > 0)
+                      persistent_workers=workers > 0, drop_last=drop)
 
 
 def log_runtime(name: str, device: str, amp: bool):

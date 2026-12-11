@@ -20,10 +20,14 @@ Phase 1b V9 switches (defaults unchanged, so Phase 1's E9c is unchanged):
   masking (He et al., 2022); Phase 1 hid contiguous 2x2x2 blocks;
 - ``train.loss``: "bce" (Phase 1's lesion-weighted BCE) or "mse" (the
   squared error on hidden patches of He et al., ``mae.losses.masked_mse``);
-- ``train.keep``: "last" (Phase 1: the final epoch) or "best" (the epoch with
-  the lowest validation loss, the one checkpoint rule of Phase 1b; the
-  validation masks are then drawn from a fixed seed, the same every epoch, so
-  epochs are compared on the same hidden patches).
+- ``train.keep``: "last" (Phase 1: the final epoch) or "best", the Phase 1b
+  checkpoint rule (approved 11 Dec 2026, ``utils.checkpoint_rule``): the
+  images given are split 90 / 10 before training from the recorded seed
+  ``data.inner_seed`` (default: the run's seed), refusing any image held out
+  under amendment A5; the model trains on the 90 % and keeps the epoch with
+  the lowest masked loss (its training objective) on the 10 %, the masks
+  drawn from a fixed seed, the same every epoch, so epochs are compared on
+  the same hidden patches.
 Every epoch's train and validation loss is written to ``history_mae.json``.
 
 Every checkpoint carries the provenance of utils.provenance; the export path
@@ -40,6 +44,8 @@ from ..data.nifti_dataset import LesionMaskDataset, PairedLesionDisconnectomeDat
 from ..data.paths import disconnectome_root, lesion_root, set_tier
 from ..mae.losses import masked_lesion_bce, masked_mse
 from ..mae.model import HiEndMAE3D
+from ..utils.checkpoint_rule import (InnerSelection, dataset_names, fixed_rng, inner_split,
+                                     write_inner_files)
 from ..utils.logging_utils import get_logger
 from ..utils.provenance import checkpoint_provenance, run_provenance
 from ..utils.runtime import (autocast_ctx, log_runtime, make_grad_scaler,
@@ -158,8 +164,16 @@ def run_mae(cfg: Dict):
     workers = int(cfg.get("num_workers", 0))
     in_shape = tuple(cfg["data"]["resolution"])
     dataset, in_channels = build_mae_dataset(cfg, in_shape)
-    tr_idx, va_idx = _split(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
-    train_loader = make_loader(Subset(dataset, tr_idx), cfg["train"]["batch_size"], True, device, workers)
+    split_rec = None
+    if keep == "best":
+        names = dataset_names(dataset)
+        tr_idx, va_idx, split_rec = inner_split(names, cfg["data"].get("inner_seed", cfg["seed"]),
+                                                cfg["data"].get("val_frac", 0.1), cfg.get("held_out"))
+        write_inner_files(cfg["out_dir"], "mae", names, va_idx, tr_idx)
+    else:
+        tr_idx, va_idx = _split(len(dataset), cfg["data"].get("val_frac", 0.1), cfg["seed"])
+    train_loader = make_loader(Subset(dataset, tr_idx), cfg["train"]["batch_size"], True, device, workers,
+                               drop_single_last=(keep == "best"))   # Phase 1b (V9): no batch of one
     val_loader = make_loader(Subset(dataset, va_idx), cfg["train"]["batch_size"], False, device, workers)
     log.info("masking blocks %s, loss %s, checkpoint kept: %s epoch", list(m["block"]), loss_name, keep)
     log.info("Hi-End MAE (Arm D): %d images (%s, input %s), resolution %s, patch %d, grid %s, mask_ratio %.2f, "
@@ -180,6 +194,10 @@ def run_mae(cfg: Dict):
 
     epochs = cfg["train"]["epochs"]
     prov = run_provenance(cfg, epochs)
+    selection = None
+    if keep == "best":
+        prov["inner_split"] = split_rec
+        selection = InnerSelection(cfg["out_dir"], "mae", split_rec, bool(cfg.get("keep_every_epoch", False)))
     tracker = ParamChangeTracker(model)
     example = example_inputs(dataset, va_idx, positions=(0,), device=device)
     what = f"the MAE latent ({model.pooling} pooling)"
@@ -197,10 +215,12 @@ def run_mae(cfg: Dict):
         if epoch == 0:
             check_export_reached(model, example, what)
         model.eval()
-        with torch.no_grad(), torch.random.fork_rng(devices=_cuda(device)):
-            if keep == "best":
-                torch.manual_seed(int(cfg["seed"]) + 4242)        # the same hidden patches every epoch
-            vt = [_step(model, vol, lw, device, False, amp=amp, loss_name=loss_name) for vol in val_loader]
+        if keep == "best":
+            with torch.no_grad(), fixed_rng(selection.rng_seed, device):   # the same hidden patches every epoch
+                vt = [_step(model, vol, lw, device, False, amp=amp, loss_name=loss_name) for vol in val_loader]
+        else:
+            with torch.no_grad(), torch.random.fork_rng(devices=_cuda(device)):
+                vt = [_step(model, vol, lw, device, False, amp=amp, loss_name=loss_name) for vol in val_loader]
         val = float(np.mean(vt)) if vt else float(last)
         rec = {"epoch": epoch + 1, "loss": loss_name, "train": float(last), "val": val}
         history.append(rec)
@@ -213,11 +233,20 @@ def run_mae(cfg: Dict):
                 "loss": loss_name, "keep": keep, "val": val,
                 "provenance": checkpoint_provenance(prov, epoch + 1),
                 "trained_params": sorted(trained)}
+        if keep == "best":
+            is_best = selection.update(epoch, val)
+            ckpt["checkpoint_rule"] = selection.record()
+            torch.save(ckpt, last_path)
+            if selection.keep_every_epoch:
+                torch.save(ckpt, selection.epoch_path(epoch))
+            if is_best:
+                best_val, best_epoch = val, epoch
+                torch.save(dict(ckpt, best_val=val), ckpt_path)
+            selection.write()
+            continue
         torch.save(ckpt, last_path)
         if val < best_val:
             best_val, best_epoch = val, epoch
-            if keep == "best":
-                torch.save(dict(ckpt, best_val=val), ckpt_path)
     log.info("checkpoint at %s", ckpt_path)
 
     if keep == "best":
@@ -225,6 +254,7 @@ def run_mae(cfg: Dict):
         model.load_state_dict(best["state_dict"])
         trained = set(best["trained_params"])
         model.checkpoint_provenance = best["provenance"]
+        model.checkpoint_rule = selection.record()
         log.info("kept the best epoch: %d (val %.4f)", best_epoch + 1, best_val)
     else:
         trained = tracker.trained(model)
