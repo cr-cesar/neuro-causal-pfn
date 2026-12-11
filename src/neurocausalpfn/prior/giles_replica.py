@@ -493,8 +493,9 @@ MIN_N = 15   # prescription_processor.min_n: slices smaller than this are skippe
 # Steps, inside one trial's training slice (the evaluation slice is never
 # touched until the last prediction):
 #   1. split the training slice into ``k_folds`` folds (KFold, shuffled, seeded);
-#   2. on each fold's complement fit mu0 on arm 0 and mu1 on arm 1 (regressors
-#      of Y on x), and predict both on the held-out fold;
+#   2. on each fold's complement fit mu0 on arm 0 and mu1 on arm 1 with the
+#      family's CLASSIFIER (the same one the S-learner uses; decision of 11 Dec),
+#      and take its probability of Y = 1 on the held-out fold as mu_w(x);
 #   3. pseudo-outcome, propensity KNOWN = 0.5 (randomised trial, not fitted):
 #        phi = mu1(x) - mu0(x) + (W - 0.5) / (0.5 * 0.5) * (Y - mu_W(x));
 #      each patient's phi uses only nuisance models that never saw that patient;
@@ -505,17 +506,18 @@ MIN_N = 15   # prescription_processor.min_n: slices smaller than this are skippe
 #      equal to the S-learner's, so the two are compared at the same n, and
 #      costs one fit instead of k. The nuisance-independence the DR error bound
 #      needs holds because phi_i never depends on a model fitted on patient i.)
-# Cost per (trial, fold): 2 * k_folds + 1 regressor fits (11 at k = 5) against
-# one classifier fit for the S-learner.
+# Cost per (trial, fold): 2 * k_folds classifier fits + 1 regressor fit (11 at
+# k = 5) against one classifier fit for the S-learner.
 #
 # PEHE: tau_hat enters ``score_predictions`` as p1 = tau_hat, p0 = 0. Every
 # score there uses only p1 - p0 (pehe_paper = RMSE(tau_hat, 2 y_true - 1)), so
 # the DR-learner is scored exactly like the S-learner.
 #
 # Regressors: name -> factory returning an sklearn-style regressor (fit /
-# predict). The DR-learner of classifier ``name`` uses the regressor registered
-# under the same name (``pfn.panel`` registers TabPFN's); classifiers without
-# one get no DR rows.
+# predict), used for the FINAL stage only. The DR-learner of classifier
+# ``name`` uses that classifier for mu0 / mu1 and the regressor registered
+# under the same name for the final stage (``pfn.panel`` registers TabPFN's);
+# classifiers without one get no DR rows.
 REGRESSORS: Dict[str, Callable] = {}
 SECONDARY_LEARNERS = ("dr",)
 DR_PROPENSITY = 0.5
@@ -544,6 +546,20 @@ def _fit_predict_regressor(X, y, Xte, name, fallback: float) -> np.ndarray:
     return np.asarray(m.predict(Xte), dtype=float).ravel()
 
 
+def _fit_predict_arm(X, y, Xte, name, fallback: float) -> np.ndarray:
+    """mu_w(x) = P(Y = 1 | x, arm w) from the family's classifier (the
+    S-learner's); a constant when the arm has one outcome class, and
+    ``fallback`` when the arm is empty."""
+    y = np.asarray(y)
+    if len(y) == 0:
+        return np.full(len(Xte), float(fallback))
+    if len(set(y.tolist())) <= 1:
+        return np.full(len(Xte), float(y[0]))
+    m = _classifier(name)
+    m.fit(X, y)
+    return np.asarray(m.predict_proba(Xte)[:, 1], dtype=float)
+
+
 def dr_pseudo_outcome(W, Y, mu0, mu1, e: float = DR_PROPENSITY) -> np.ndarray:
     """phi = mu1 - mu0 + (W - e) / (e (1 - e)) * (Y - mu_W), propensity e known."""
     W, Y = np.asarray(W, dtype=float), np.asarray(Y, dtype=float)
@@ -566,8 +582,8 @@ def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
     for fit_idx, held in KFold(n_splits=k, shuffle=True, random_state=seed).split(np.arange(n)):
         Xf, Wf, Yf = Xtr[fit_idx], W[fit_idx], Y[fit_idx]
         fallback = float(Yf.mean())
-        mu1 = _fit_predict_regressor(Xf[Wf == 1], Yf[Wf == 1], Xtr[held], name, fallback)
-        mu0 = _fit_predict_regressor(Xf[Wf == 0], Yf[Wf == 0], Xtr[held], name, fallback)
+        mu1 = _fit_predict_arm(Xf[Wf == 1], Yf[Wf == 1].astype(int), Xtr[held], name, fallback)
+        mu0 = _fit_predict_arm(Xf[Wf == 0], Yf[Wf == 0].astype(int), Xtr[held], name, fallback)
         phi[held] = dr_pseudo_outcome(W[held], Y[held], mu0, mu1)
     tau_hat = _fit_predict_regressor(Xtr, phi, Xte, name, 0.0)
     out = (tau_hat, np.zeros(len(Xte)))
@@ -776,7 +792,8 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     (train_idx, test_idx) pairs, e.g. from :func:`group_folds`.
 
     ``learners`` may include ``"dr"``: the secondary DR-learner (see
-    ``_fit_predict_dr``) for every classifier with a registered regressor,
+    ``_fit_predict_dr``: the classifier's probabilities as outcome models, a
+    regressor as final stage) for every classifier with a registered regressor,
     cross-fitted over ``dr_folds`` folds seeded with ``dr_seed``. Its rows have
     ``analysis = "secondary"`` and never enter the headline selection. It
     assumes the randomised allocation (propensity 0.5), so it is refused for a
@@ -831,7 +848,7 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                 in_context = cname in ESTIMATORS
                 for learner in (("in_context",) if in_context else learners):
                     if learner == "dr" and cname not in REGRESSORS:
-                        continue                    # no regressor of this family
+                        continue                    # no final-stage regressor of this family
                     if in_context:
                         p1, p0 = ESTIMATORS[cname](Xtr, W, Y, Xte)
                         p1, p0 = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()

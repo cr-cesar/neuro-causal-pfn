@@ -47,24 +47,37 @@ def test_pseudo_outcome_formula():
 
 
 def test_cross_fitting_fit_count_and_out_of_fold(monkeypatch):
-    seen = []
+    clf_fits, reg_fits = [], []
 
-    class _Count:
+    class _CountClf:
+        """outcome models: the classifier, fitted on binary Y, read by predict_proba"""
         def fit(self, X, y):
-            seen.append(set(np.round(X[:, 0], 9)))
+            assert set(np.unique(y)) <= {0, 1}
+            clf_fits.append(set(np.round(X[:, 0], 9)))
+            self.classes_ = np.array([0, 1]); self.m = float(np.mean(y)); return self
+
+        def predict_proba(self, X):
+            return np.tile([1 - self.m, self.m], (len(X), 1))
+
+    class _CountReg:
+        """final stage: the regressor, fitted on the continuous pseudo-outcome"""
+        def fit(self, X, y):
+            reg_fits.append((set(np.round(X[:, 0], 9)), np.asarray(y)))
             self.m = float(np.mean(y)); return self
 
         def predict(self, X):
             return np.full(len(X), self.m)
 
-    monkeypatch.setattr(gr, "REGRESSORS", {"cnt": _Count})
+    monkeypatch.setattr(gr, "CLASSIFIERS", {"cnt": _CountClf})
+    monkeypatch.setattr(gr, "REGRESSORS", {"cnt": _CountReg})
     rng = np.random.default_rng(1)
-    X = rng.normal(size=(60, 2)); W = np.tile([0, 1], 30); Y = rng.normal(size=60)
+    X = rng.normal(size=(60, 2)); W = np.tile([0, 1], 30); Y = rng.integers(0, 2, 60).astype(float)
     tau, zero, phi = gr._fit_predict_dr(X, W, Y, X[:7], "cnt", k_folds=5, seed=3, return_phi=True)
-    assert len(seen) == 2 * 5 + 1                      # mu0, mu1 per fold + one final stage
-    assert seen[-1] == set(np.round(X[:, 0], 9))       # final stage: whole training slice
-    for s in seen[:-1]:
-        assert len(s) < 60 * 0.5                       # an arm of 4/5 of the slice
+    assert len(clf_fits) == 2 * 5 and len(reg_fits) == 1     # mu0, mu1 per fold + one final stage
+    assert reg_fits[0][0] == set(np.round(X[:, 0], 9))       # final stage: whole training slice
+    assert np.allclose(reg_fits[0][1], phi)                  # ... on the out-of-fold pseudo-outcome
+    for s in clf_fits:
+        assert len(s) < 60 * 0.5                             # an arm of 4/5 of the slice
     assert tau.shape == (7,) and np.all(zero == 0) and phi.shape == (60,)
     # seeded: the same folds every time
     tau2, _ = gr._fit_predict_dr(X, W, Y, X[:7], "cnt", k_folds=5, seed=3)
@@ -72,18 +85,20 @@ def test_cross_fitting_fit_count_and_out_of_fold(monkeypatch):
 
 
 def test_dr_recovers_a_known_heterogeneous_effect(sk_test):
+    # binary outcome, as in the virtual trial: P(Y=1) = base + tau(x) * W
     rng = np.random.default_rng(0)
-    n, n_te = 1500, 500
+    n, n_te = 3000, 500
     X = rng.normal(size=(n + n_te, 3))
-    tau = 1.5 * np.tanh(X[:, 0])                       # heterogeneous true effect
+    tau = 0.4 * np.tanh(2 * X[:, 0])                   # heterogeneous true effect in [-0.4, 0.4]
+    base = 0.5 + 0.1 * np.tanh(X[:, 1]) - tau / 2
     W = rng.integers(0, 2, n + n_te)                   # randomised, propensity 0.5
-    Y = 0.8 * X[:, 1] + tau * W + 0.5 * rng.normal(size=n + n_te)
+    Y = (rng.random(n + n_te) < base + tau * W).astype(int)
     tau_hat, p0 = gr._fit_predict_dr(X[:n], W[:n], Y[:n], X[n:], sk_test, k_folds=5, seed=0)
     pehe_dr = gr.pehe(tau_hat - p0, tau[n:])
     pehe_const = gr.pehe(np.full(n_te, tau[:n].mean()), tau[n:])   # the average effect only
     pehe_perm = gr.pehe(rng.permutation(tau_hat), tau[n:])          # chance ordering
-    assert pehe_dr < 0.6 * pehe_const and pehe_dr < 0.6 * pehe_perm
-    assert np.corrcoef(tau_hat, tau[n:])[0, 1] > 0.8
+    assert pehe_dr < 0.9 * pehe_const and pehe_dr < 0.6 * pehe_perm
+    assert np.corrcoef(tau_hat, tau[n:])[0, 1] > 0.6
 
 
 def test_dr_in_the_replica_is_secondary_and_scored_like_s(sk_test):
@@ -170,5 +185,5 @@ def test_panel_registers_the_tabpfn_regressor_twin(monkeypatch):
     for key in ("device", "n_estimators", "random_state", "ignore_pretraining_limits"):
         assert clf_kw[key] == reg_kw[key]               # same settings as the classifier
     monkeypatch.setenv("TABPFN_MODEL_PATH", "/x/ft.pth")
-    with pytest.raises(ValueError, match="untuned"):
+    with pytest.raises(ValueError, match="final stage"):
         panel.make_tabpfn_regressor(device="cpu")

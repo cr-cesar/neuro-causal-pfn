@@ -142,13 +142,17 @@ class LoggedRegressor:
 
 def make_tabpfn_regressor(device: Optional[str] = None, n_estimators="auto", seed: int = 0) -> LoggedRegressor:
     """TabPFN's regressor with the classifier's settings (device, ensemble
-    size incl. TABPFN_N_ESTIMATORS, seed, no pretraining limits): the outcome
-    and final-stage models of the secondary DR-learner (giles_replica)."""
+    size incl. TABPFN_N_ESTIMATORS, seed, no pretraining limits): the final
+    stage of the secondary DR-learner (giles_replica). The DR-learner's
+    outcome models are the TabPFN classifier itself, which may be a fine-tuned
+    checkpoint; the final stage is a regression and has no fine-tuned twin."""
     os.environ.setdefault("TABPFN_MODEL_CACHE_SIZE", "2")
     if os.environ.get("TABPFN_MODEL_PATH"):
-        # a fine-tuned checkpoint is a classifier; there is no regressor twin
-        raise ValueError("TABPFN_MODEL_PATH is set: the DR-learner is defined for the untuned "
-                         "TabPFN only (a fine-tuned classifier checkpoint has no regressor)")
+        # the outcome models could use the fine-tuned classifier, but the
+        # final stage needs a regressor and the checkpoint has none
+        raise ValueError("TABPFN_MODEL_PATH is set: the DR-learner's final stage needs TabPFN's "
+                         "regressor, and a fine-tuned classifier checkpoint has no regressor; "
+                         "the outcome models alone could use it, so the DR-learner is refused")
     from tabpfn import TabPFNRegressor
     from tabpfn.settings import settings
 
