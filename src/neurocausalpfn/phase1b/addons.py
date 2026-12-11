@@ -38,6 +38,7 @@ The added term's weight is not set here: ``train_addon`` fixes it by the
 1 : 1 rule of Section 8.2.
 """
 import math
+import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -549,6 +550,9 @@ class CoverageHead(Element):
         from .coverage import half_masks
 
         nets = need(self.settings, "train_networks", self.run)
+        self.groups_record = None
+        if nets == "groups_file":
+            nets = self._from_groups_file()
         atlas_dir = self.settings.get("atlas_dir")
         if not atlas_dir:
             raise MissingLabelError(f"{self.run}: needs the trial atlas folder (--atlas-dir)")
@@ -559,8 +563,33 @@ class CoverageHead(Element):
         self.h = nn.Linear(zdim, len(keys))
         self.eps = 1e-3
 
+    def _from_groups_file(self):
+        """The training networks from the drawn groups (``phase1b.v11_groups``);
+        refuses while the overlap check and the draw have not been run."""
+        from .v11_groups import GroupsError, load_groups, md5_file, resolve_groups_file
+
+        path = need(self.settings, "groups_file", self.run)
+        run_key = need(self.settings, "groups_run", self.run)
+        path = resolve_groups_file(path)
+        if not os.path.isfile(path):
+            raise OpenChoiceError(
+                f"{self.run}: no groups file at {path}. The groups are drawn after the overlap "
+                f"table and the seed are posted: run scripts/phase1b/v11_overlap_check.py, then "
+                f"scripts/phase1b/v11_draw_groups.py.")
+        groups = load_groups(path)
+        if run_key not in groups["train_networks"]:
+            raise GroupsError(f"{self.run}: {path} has no groups for {run_key}")
+        self.groups_record = {"file": os.path.basename(path), "md5": md5_file(path),
+                              "seed": groups["seed"], "table_md5": groups.get("table_md5"),
+                              "run": run_key, "train_networks": groups["train_networks"][run_key],
+                              "excluded": groups.get("excluded", {}).get(run_key)}
+        return groups["train_networks"][run_key]
+
     def state(self):
-        return {"halves": list(self.keys), "logit_clip": self.eps}
+        out = {"halves": list(self.keys), "logit_clip": self.eps}
+        if getattr(self, "groups_record", None):
+            out["groups"] = self.groups_record
+        return out
 
     def targets(self, x):
         # counts in float32 outside mixed precision (a half can hold more
