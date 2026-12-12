@@ -409,11 +409,12 @@ REGISTRY: List[Experiment] = [
     Experiment(
         eid="V6b", arm="Phase1b", title="V7's twin: regression on NIHSS and age (amendment A2)",
         what_changes="V7 with its objective only changed: y-aware contrastive -> squared error "
-                     "of a linear regression head on the standardised NIHSS and age",
+                     "of a regression head (V7's head shape, 2 outputs) on the standardised NIHSS and age",
         baseline="V7 (same encoders, inputs, labels, epochs, batch, optimiser, data path, "
                  "checkpoint rule and exported code)",
         variant="V7's two E1-bin encoders (lesion, disconnectome; last feature map flattened, "
-                "50 outputs) and a linear head g shared by both, as V7's projection head is; "
+                "50 outputs) and a head g of V7's shape (50 -> 50 -> 2 outputs) shared by both, as "
+                "V7's projection head is; "
                 "loss = mean over both views of (y - g(f(x)))^2 on the standardised "
                 "(NIHSS, age); 32 epochs; checkpoint by the Phase 1b rule; exports the "
                 "disconnectome encoder's code.",

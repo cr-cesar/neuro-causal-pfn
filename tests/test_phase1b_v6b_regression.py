@@ -57,7 +57,7 @@ def test_v6b_trains_one_epoch_and_exports_v7s_code(cohort, tmp_path):
     names = model.trained_parameter_names
     assert all(n in names for n, _ in model.enc_disco.named_parameters(prefix="enc_disco"))
     assert all(n in names for n, _ in model.enc_lesion.named_parameters(prefix="enc_lesion"))
-    assert model.dec is None and isinstance(model.head, torch.nn.Linear) and model.head.out_features == 2
+    assert model.dec is None and model.head[-1].out_features == 2
     # the exported code: the disconnectome encoder's outputs, V7's shape
     x = torch.zeros(3, 1, *SHAPE)
     v7 = YAwareModel(SHAPE, 6, CHANNELS, proj_dim=8).eval()
@@ -67,8 +67,9 @@ def test_v6b_trains_one_epoch_and_exports_v7s_code(cohort, tmp_path):
 
 def test_v6b_and_v7_differ_only_in_the_objective(cohort, tmp_path):
     root, _ = cohort
-    # same architecture: identical encoders (names, shapes, parameter count) and,
-    # for one seed, the same initial encoder weights; only the head differs
+    # same architecture: identical encoders and head structure (names, shapes,
+    # parameter count; for one seed the same initial weights) except the head's
+    # last layer, whose output size is 2 labels instead of V7's projection size
     torch.manual_seed(0)
     v7 = YAwareModel(SHAPE, 6, CHANNELS, proj_dim=8)
     torch.manual_seed(0)
@@ -79,6 +80,16 @@ def test_v6b_and_v7_differ_only_in_the_objective(cohort, tmp_path):
     assert n_enc(v7) == n_enc(v6b)
     assert {n.split(".")[0] for n, _ in v7.named_parameters()} == \
            {n.split(".")[0] for n, _ in v6b.named_parameters()} == {"enc_lesion", "enc_disco", "head"}
+    p7, p6 = dict(v7.named_parameters()), dict(v6b.named_parameters())
+    assert list(p7) == list(p6)
+    last = {"head.2.weight", "head.2.bias"}
+    for k in p7:
+        if k not in last:
+            assert p7[k].shape == p6[k].shape and torch.equal(p7[k], p6[k]), k
+    assert p7["head.2.weight"].shape == (8, 6) and p6["head.2.weight"].shape == (2, 6)
+    assert [type(m) for m in v7.head] == [type(m) for m in v6b.head]
+    n_all = lambda m: sum(p.numel() for p in m.parameters())
+    assert n_all(v7) - n_all(v6b) == (8 - 2) * (6 + 1)          # only the last layer's outputs differ
 
     # same data: the same labelled maps, inner split, standardisation and initial encoders
     m7, _ = run_yaware(_cfg(root, str(tmp_path / "v7"), "yaware"))

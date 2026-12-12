@@ -38,9 +38,10 @@ V6b (amendment A2, approved 11 Dec 2026) is V7's twin with only the objective
 changed: the same two encoders (lesion and disconnectome), inputs, labels,
 epochs, batch size, optimiser, data path, checkpoint rule and exported code,
 but the y-aware loss is replaced by a squared-error regression head g on the
-standardised (NIHSS, age) (``loss.objective = "regression"``). g is a linear
-layer (V6's head, with one output per label), shared by both encoders as V7's
-projection head is, so each patient's two codes are scored against its labels:
+standardised (NIHSS, age) (``loss.objective = "regression"``). g has V7's
+projection-head shape (zdim -> zdim, ReLU, then one output per label in place
+of V7's projection size) and is shared by both encoders as V7's head is, so
+each patient's two codes are scored against its labels (decided 11 Dec 2026):
 
   L = (1 / 2Bk) sum_i sum_{v in {lesion, disconnectome}} || y_i - g(f_v(x_i^v)) ||^2
 
@@ -104,8 +105,8 @@ def objective_of(cfg) -> str:
 
 
 class YAwareModel(nn.Module):
-    """V7's network. With ``objective = "regression"`` (V6b) the projection
-    head is replaced by a linear regression head with ``n_labels`` outputs;
+    """V7's network. With ``objective = "regression"`` (V6b) the head keeps
+    V7's shape but its last layer has ``n_labels`` outputs (a regression head);
     the encoders are built first and identically, so for one seed V6b and V7
     start from the same encoder weights."""
 
@@ -115,10 +116,8 @@ class YAwareModel(nn.Module):
         self.objective = objective
         self.enc_lesion = FlatEncoder(1, channels, zdim, in_shape, backbone)
         self.enc_disco = FlatEncoder(1, channels, zdim, in_shape, backbone)
-        if objective == "regression":
-            self.head = nn.Linear(zdim, n_labels)
-        else:
-            self.head = nn.Sequential(nn.Linear(zdim, zdim), nn.ReLU(inplace=True), nn.Linear(zdim, proj_dim))
+        out_dim = n_labels if objective == "regression" else proj_dim
+        self.head = nn.Sequential(nn.Linear(zdim, zdim), nn.ReLU(inplace=True), nn.Linear(zdim, out_dim))
         self.dec = Decoder3D(1, channels, zdim, self.enc_disco.feat_shape, in_shape) if rebuild else None
 
     def forward(self, disco, lesion):
