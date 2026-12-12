@@ -435,8 +435,10 @@ REGISTRY: List[Experiment] = [
               "autoencoder at our budget', not the published 800-epoch one.",
     ),
     # Phase 1b add-on runs: E1-bin (V1's base) plus one element, trained by
-    # phase1b.train_addon on V1's exact code path. A setting left as None is
-    # one the design leaves to César: the run refuses to start until it is set.
+    # phase1b.train_addon on V1's exact code path. The settings the design left
+    # open were answered by César on 11 Dec 2026 ("The 18 settings: approved");
+    # the numbers in the comments are those of the approved list. Only V11's
+    # groups file (drawn later) and V6b (its own pull request) remain open.
     Experiment(
         eid="V2", arm="Phase1b", title="V1 with coordinate channels (Pombo et al., 2023)",
         what_changes="E1-bin's encoder reads three coordinate channels beside the map",
@@ -455,7 +457,8 @@ REGISTRY: List[Experiment] = [
                 "trains on all maps; 32 epochs.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "head", "epochs": 32,
-                "settings": {"head_input": None, "head_noise": None}},
+                # 1: the head reads the posterior mean; 2: plain squared error
+                "settings": {"head_input": "mu", "head_noise": "fixed"}},
         notes="Design document of 8 Dec 2026, Sections 5.5, 8.2, 9.1. Needs a label file (id,nihss).",
     ),
     Experiment(
@@ -465,7 +468,8 @@ REGISTRY: List[Experiment] = [
         variant="as V3 with the label NIHSS > 5 and a logistic loss; 32 epochs.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "head", "epochs": 32,
-                "settings": {"head_input": None, "binary_above": 5}},
+                # 1: the head reads the posterior mean
+                "settings": {"head_input": "mu", "binary_above": 5}},
         notes="Design document of 8 Dec 2026, Section 9.1 and amendment A1 (signed).",
     ),
     Experiment(
@@ -477,8 +481,12 @@ REGISTRY: List[Experiment] = [
                 "w by the 1 : 1 rule; 32 epochs; the overlap exported beside the latents.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "dlm", "epochs": 32,
-                "settings": {"label_dropout": None, "hidden_label_input": None, "latent_split": None,
-                             "label_likelihood": None}},
+                # 3: label hidden in half the training batches; 4: a zero plus a
+                # "label shown" channel; 5: squared error; 6: both decoders read the
+                # whole code. 7 (checkpoint with the label hidden) is superseded by
+                # the checkpoint rule of 11 Dec 2026 (no validation_label).
+                "settings": {"label_dropout": 0.5, "hidden_label_input": "zero_and_flag",
+                             "latent_split": "none", "label_likelihood": "squared_error"}},
         notes="Design document of 8 Dec 2026, Sections 5.4.3, 9.1; amendment A6 (signed).",
     ),
     Experiment(
@@ -490,9 +498,14 @@ REGISTRY: List[Experiment] = [
                 "rate 1e-5 from CaSN's Table 3; 32 epochs.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "casn", "epochs": 32,
-                "settings": {"nihss_above": 5, "surrogate": None, "xi_network": None, "delta": 0.7,
-                             "constraint_form": None, "constraint_weight": 0.1, "xi_kl_weight": 0.01,
-                             "xi_lr": 1e-5, "xi_steps_per_step": None}},
+                # 8: logistic loss of each margin; 9: two linear layers on E1-bin's
+                # features; 10: plain hinge, delta 0.7; 11: one max step per min step;
+                # 12: N(0, I) prior on the intervened code (xi_kl_weight), no second
+                # KL on the code; 13: NIHSS > 5 (V5s3: > 3, the sensitivity arm)
+                "settings": {"nihss_above": 5, "surrogate": "logistic",
+                             "xi_network": "head_on_features", "delta": 0.7,
+                             "constraint_form": "hinge", "constraint_weight": 0.1, "xi_kl_weight": 0.01,
+                             "xi_lr": 1e-5, "xi_steps_per_step": 1}},
         notes="Design document of 8 Dec 2026, Sections 5.4.1, 9.1, 9.4; amendment A1 (signed).",
     ),
     Experiment(
@@ -502,9 +515,14 @@ REGISTRY: List[Experiment] = [
         variant="V5 with nihss_above 3; seed 0 only; outside the decisive family.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "casn", "epochs": 32,
-                "settings": {"nihss_above": 3, "surrogate": None, "xi_network": None, "delta": 0.7,
-                             "constraint_form": None, "constraint_weight": 0.1, "xi_kl_weight": 0.01,
-                             "xi_lr": 1e-5, "xi_steps_per_step": None}},
+                # 8: logistic loss of each margin; 9: two linear layers on E1-bin's
+                # features; 10: plain hinge, delta 0.7; 11: one max step per min step;
+                # 12: N(0, I) prior on the intervened code (xi_kl_weight), no second
+                # KL on the code; 13: NIHSS > 5 (V5s3: > 3, the sensitivity arm)
+                "settings": {"nihss_above": 3, "surrogate": "logistic",
+                             "xi_network": "head_on_features", "delta": 0.7,
+                             "constraint_form": "hinge", "constraint_weight": 0.1, "xi_kl_weight": 0.01,
+                             "xi_lr": 1e-5, "xi_steps_per_step": 1}},
         notes="Design document of 8 Dec 2026, Sections 8.3 and 9.4.",
     ),
     Experiment(
@@ -515,9 +533,13 @@ REGISTRY: List[Experiment] = [
                 "MLP of u (leaky ReLU, as the source); q(z | x, u); 32 epochs.",
         tiers=("T4",), entry="phase1b",
         params={"kind": "addon", "element": "ivae", "epochs": 32,
-                "settings": {"prior_hidden": None, "encoder_reads_u": None}},
+                # 14: prior network of 3 hidden layers of 64; 15: site and age
+                # appended to the flattened features; 16: site = acquisition site
+                "settings": {"prior_hidden": [64, 64, 64], "encoder_reads_u": "features",
+                             "site_definition": "acquisition_site"}},
         notes="Design document of 8 Dec 2026, Section 5.4.2. Needs a label file (id,site,age) "
-              "covering every map, with site as a number code.",
+              "covering every map, with site as a number code for the acquisition site "
+              "(setting 16: the 62 new UCLH maps are UCLH, KCH maps are KCH).",
     ),
     Experiment(
         eid="V11a", arm="Phase1b", title="Coverage head on network group A (amendment A3)",

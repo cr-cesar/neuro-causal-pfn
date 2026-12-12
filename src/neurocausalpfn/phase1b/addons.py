@@ -32,8 +32,9 @@ differ only in their element:
   coverage counted on the map cut exactly as the trials cut it (> 0.5),
   logit clipped at 0.001 and 0.999 (the drafted head).
 
-Every setting the design leaves open is ``None`` in the registry and must be
-set before the run starts: ``need`` refuses to guess (``OpenChoiceError``).
+Every setting the design left open was answered by César on 11 Dec 2026
+(the registry holds the approved values); a setting still ``None`` stops
+the run: ``need`` refuses to guess (``OpenChoiceError``).
 The added term's weight is not set here: ``train_addon`` fixes it by the
 1 : 1 rule of Section 8.2.
 """
@@ -468,6 +469,12 @@ class IVAEPrior(Element):
         self.enc_u = need(s, "encoder_reads_u", r)              # "features" or "channels"
         if self.enc_u not in ("features", "channels"):
             raise ValueError(f"encoder_reads_u: 'features' or 'channels', got {self.enc_u!r}")
+        # what the label file's site column means (setting 16, 11 Dec 2026): the
+        # site where the map was acquired. The code reads the column as given;
+        # the setting is checked and recorded so the label file is built to it.
+        self.site_definition = need(s, "site_definition", r)
+        if self.site_definition != "acquisition_site":
+            raise ValueError(f"site_definition: 'acquisition_site', got {self.site_definition!r}")
         self.zdim, self.channels, self.backbone, self.in_shape = zdim, channels, backbone, in_shape
         self._vae = [vae]                                       # built in ``build_u`` once u's size is known
         self._state = {}
@@ -498,7 +505,8 @@ class IVAEPrior(Element):
         if fit_rows is not None:
             cats = sorted({float(v) for v in site[list(fit_rows)]})
             a = age[list(fit_rows)]
-            self._state = {"site_categories": cats, "age_mean": float(a.mean()),
+            self._state = {"site_definition": self.site_definition,
+                           "site_categories": cats, "age_mean": float(a.mean()),
                            "age_sd": float(a.std(ddof=1)) or 1.0}
         st = self._state
         unknown = sorted({float(v) for v in site} - set(st["site_categories"]))

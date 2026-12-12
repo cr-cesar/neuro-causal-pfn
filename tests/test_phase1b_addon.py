@@ -30,8 +30,10 @@ SETTINGS = {
     "casn_own": {"nihss_above": 20, "surrogate": "logistic", "xi_network": "own_encoder",
                  "delta": 0.7, "constraint_form": "squared_hinge", "constraint_weight": 0.1,
                  "xi_kl_weight": 0.01, "xi_lr": 1e-5, "xi_steps_per_step": 2},
-    "ivae": {"prior_hidden": [16, 16], "encoder_reads_u": "features"},
-    "ivae_channels": {"prior_hidden": [8], "encoder_reads_u": "channels"},
+    "ivae": {"prior_hidden": [16, 16], "encoder_reads_u": "features",
+             "site_definition": "acquisition_site"},
+    "ivae_channels": {"prior_hidden": [8], "encoder_reads_u": "channels",
+                      "site_definition": "acquisition_site"},
 }
 
 
@@ -172,18 +174,25 @@ def test_coverage_head_targets_are_the_trials_counts(cohort, tmp_path):
 
 
 def test_open_choices_are_refused(tmp_path):
-    """A setting the design leaves to César stops the run instead of being guessed."""
+    """A setting the design leaves to César stops the run instead of being guessed.
+    Since 11 Dec 2026 only V11's groups file is open (not drawn yet); any
+    other setting set back to None is refused the same way."""
     from neurocausalpfn.vae.conv3d_vae import ConvVAE3D
 
-    for eid in ("V3", "V3b", "V4", "V5", "V5s3", "V10", "V11a", "V11b"):
+    def _vae():
+        return ConvVAE3D(1, zdim=4, in_shape=SHAPE, channels=tuple(CHANNELS), backbone="resnet")
+
+    for eid in ("V11a", "V11b"):         # the groups are not drawn (no groups file): refused
         p = get_experiment(eid).params
-        settings = dict(p["settings"])
-        if eid.startswith("V11"):        # the groups are not drawn (no groups file): refused
-            settings["groups_file"] = str(tmp_path / "no_groups.json")
-        el = make_element(p["element"], settings, eid)
-        vae = ConvVAE3D(1, zdim=4, in_shape=SHAPE, channels=tuple(CHANNELS), backbone="resnet")
+        settings = dict(p["settings"], groups_file=str(tmp_path / "no_groups.json"))
         with pytest.raises(OpenChoiceError):
-            el.setup(vae, SHAPE, 4, tuple(CHANNELS), "resnet")
+            make_element(p["element"], settings, eid).setup(_vae(), SHAPE, 4, tuple(CHANNELS), "resnet")
+    for eid, key in (("V3", "head_input"), ("V4", "label_dropout"), ("V5", "surrogate"),
+                     ("V10", "prior_hidden"), ("V10", "site_definition")):
+        p = get_experiment(eid).params
+        settings = dict(p["settings"], **{key: None})
+        with pytest.raises(OpenChoiceError):
+            make_element(p["element"], settings, eid).setup(_vae(), SHAPE, 4, tuple(CHANNELS), "resnet")
     p = get_experiment("V2").params                                          # V2 has none open
     make_element(p["element"], p["settings"], "V2").setup(
         ConvVAE3D(1, zdim=4, in_shape=SHAPE, channels=tuple(CHANNELS), backbone="resnet"),
