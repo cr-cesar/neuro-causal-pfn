@@ -2,10 +2,10 @@
 
 Question: how much of what an encoder's latents give the fixed estimator could
 three routine clinical variables give instead? On one representation (V1 in
-the plan), in every trial (network x split), only the patients with NIHSS, age
-and sex all recorded are kept, and the fixed estimator (default TabPFN as an
-S-learner, the same classifier and learner as the primary scoring) is fitted
-three times on that same subset:
+the plan), in every trial (network x split), the patients with NIHSS recorded
+are kept (amended 12 Dec 2026, see "Which patients are kept" below), and the
+fixed estimator (default TabPFN as an S-learner, the same classifier and
+learner as the primary scoring) is fitted three times on that same subset:
 
 - ``latents``: the representation alone;
 - ``clinical``: NIHSS, age and sex alone;
@@ -16,15 +16,29 @@ susceptible patients, same ``MIN_N`` rule on the full slice, and the same
 simulated allocation W and response Y (``GilesTrial`` with the fold's seed,
 run on the full training slice). Only then are the patients missing any
 clinical variable removed, from the training side (with their simulated W and
-Y) and from the evaluation side. So the subset is a complete-case restriction
-of the primary trial, not a new trial, and the three fits see exactly the same
-patients with exactly the same W and Y. A fold whose complete-case training
-side falls below ``MIN_N``, or loses every evaluation patient, or has one arm
+Y) and from the evaluation side. So the subset is a restriction of the
+primary trial, not a new trial, and the three fits see exactly the same
+patients with exactly the same W and Y. A fold whose kept training side
+falls below ``MIN_N``, or loses every evaluation patient, or has one arm
 empty, is skipped and reported.
 
+Which patients are kept (César, 12 Dec 2026, replacing the 11 Dec
+complete-case rule). NIHSS is required: a clinical baseline without severity
+is not one. Age and sex are not required by default: TabPFN-3.5, the fixed
+estimator, takes missing feature values natively (its input check accepts
+NaN in X; the v3.5 architecture records a NaN indicator per cell and then
+imputes the training mean, as TabPFN v2 does), so a missing age or sex is
+passed as missing (``require=("nihss",)``). In the virtual trials missingness
+cannot relate to the effect, which depends only on the map. For an estimator
+without native missing values the rule is ``choose_rule``: sex is dropped as a
+variable if requiring it loses more than 5 % of the patients with NIHSS, age
+only if requiring it loses more than 20 %; otherwise the variable is required.
+The two thresholds were fixed before any count was read. Latents alone are
+always fitted on the same patients as the clinical variables.
+
 Clinical values enter the estimator as they are (NIHSS points, age in years,
-sex 1 = male / 0 = female), with no scaling: the primary scoring applies none
-to the latents either.
+sex 1 = male / 0 = female, nan = missing), with no scaling: the primary
+scoring applies none to the latents either.
 
 Output: one row per (deficit, fold, feature set) with the counts (enrolled on
 the evaluation side before and after the restriction, and per arm on the
@@ -49,6 +63,12 @@ from . import giles_replica as gr
 
 CLINICAL_COLUMNS = ("nihss", "age", "sex")
 FEATURE_SETS = ("latents", "clinical", "latents+clinical")
+DEFAULT_REQUIRE = ("nihss",)
+# fixed estimators that take a missing feature value as missing (TabPFN-3.5)
+NAN_NATIVE = frozenset({"tabpfn"})
+# César, 12 Dec 2026: fixed before any count was read
+SEX_MAX_LOSS = 0.05
+AGE_MAX_LOSS = 0.20
 
 _MISSING = {"", "NA", "N/A", "NAN", "NONE", "NULL", "."}
 _MALE = {"M", "MALE", "1", "1.0"}
@@ -117,10 +137,60 @@ def _soop_loader(path: str, filenames: Sequence[str]) -> np.ndarray:
 CLINICAL_SOURCES: Dict[str, Callable] = {"table": load_clinical_table, "soop": _soop_loader}
 
 
+def _columns(names: Sequence[str]):
+    bad = [c for c in names if c not in CLINICAL_COLUMNS]
+    if bad:
+        raise ValueError(f"unknown clinical column(s) {bad}; choose from {CLINICAL_COLUMNS}")
+    return [CLINICAL_COLUMNS.index(c) for c in names]
+
+
+def keep_mask(clinical: np.ndarray, require: Sequence[str] = DEFAULT_REQUIRE) -> np.ndarray:
+    """True for the rows with every variable of ``require`` recorded."""
+    clinical = np.asarray(clinical, dtype=float)
+    return np.isfinite(clinical[:, _columns(require)]).all(axis=1)
+
+
 def complete_mask(clinical: np.ndarray) -> np.ndarray:
     """True for the rows with NIHSS, age and sex all recorded."""
+    return keep_mask(clinical, CLINICAL_COLUMNS)
+
+
+KEEP_OPTIONS = (("nihss",), ("nihss", "age"), ("nihss", "sex"), ("nihss", "age", "sex"))
+
+
+def option_counts(clinical: np.ndarray, rows=None) -> Dict[str, int]:
+    """Patients kept under each option of ``KEEP_OPTIONS`` (keys "nihss",
+    "nihss+age", ...), among ``rows`` (a boolean mask or indices; all rows by
+    default). Counts only."""
     clinical = np.asarray(clinical, dtype=float)
-    return np.isfinite(clinical).all(axis=1)
+    if rows is not None:
+        clinical = clinical[rows]
+    return {"+".join(o): int(keep_mask(clinical, o).sum()) for o in KEEP_OPTIONS}
+
+
+def choose_rule(counts: Dict[str, int], nan_native: bool):
+    """``(require, drop, reason)`` from the counts of ``option_counts`` alone
+    (never from an effect error). With a fixed estimator that takes missing
+    values: require NIHSS only and drop nothing. Otherwise (César, 12 Dec):
+    age is dropped as a variable only if requiring it loses more than
+    ``AGE_MAX_LOSS`` of the patients with NIHSS, sex if requiring it loses
+    more than ``SEX_MAX_LOSS``; a variable not dropped is required."""
+    n = counts["nihss"]
+    if n <= 0:
+        raise ValueError("no patient has NIHSS recorded")
+    if nan_native:
+        return ("nihss",), (), "missing age or sex passed as missing (estimator takes missing values)"
+    age_loss = 1 - counts["nihss+age"] / n
+    keep_age = age_loss <= AGE_MAX_LOSS
+    base = counts["nihss+age"] if keep_age else n
+    with_sex = counts["nihss+age+sex"] if keep_age else counts["nihss+sex"]
+    sex_loss = (base - with_sex) / n
+    keep_sex = sex_loss <= SEX_MAX_LOSS
+    require = ("nihss",) + (("age",) if keep_age else ()) + (("sex",) if keep_sex else ())
+    drop = tuple(c for c, k in (("age", keep_age), ("sex", keep_sex)) if not k)
+    reason = (f"requiring age loses {age_loss:.1%} (limit {AGE_MAX_LOSS:.0%}), "
+              f"requiring sex loses {sex_loss:.1%} (limit {SEX_MAX_LOSS:.0%})")
+    return require, drop, reason
 
 
 def _features(which: str, Z: np.ndarray, C: np.ndarray) -> np.ndarray:
@@ -135,9 +205,17 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                                folds: Sequence[Tuple[np.ndarray, np.ndarray]],
                                deficits: Optional[Sequence[int]] = None,
                                classifier: str = "tabpfn", learner: str = "one",
-                               feature_sets: Sequence[str] = FEATURE_SETS):
-    """Per-(deficit, fold, feature set) rows of the three fits on the
-    complete-case subset of each trial. ``Z`` is an array [n, d] or a per-fold
+                               feature_sets: Sequence[str] = FEATURE_SETS,
+                               require: Sequence[str] = DEFAULT_REQUIRE,
+                               drop: Sequence[str] = (),
+                               allow_missing: Optional[bool] = None):
+    """Per-(deficit, fold, feature set) rows of the three fits on the kept
+    subset of each trial (the patients with every variable of ``require``
+    recorded; NIHSS must be among them). ``drop``: clinical variables left
+    out of the features (the fallback of ``choose_rule``). A missing value in
+    a variable used but not required is passed as nan, which only an
+    estimator that takes missing values may receive: ``allow_missing``
+    defaults to ``classifier in NAN_NATIVE``. ``Z`` is an array [n, d] or a per-fold
     lookup ``(tr_idx, te_idx) -> (Z_tr, Z_te)`` exactly as for
     ``giles_replica.evaluate_representation``; ``clinical`` is [n, 3]
     row-aligned with ``labels_df``. ``classifier`` / ``learner`` are the
@@ -149,7 +227,20 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
     clinical = np.asarray(clinical, dtype=float)
     if clinical.shape != (len(labels_df), len(CLINICAL_COLUMNS)):
         raise ValueError(f"clinical has shape {clinical.shape}, expected ({len(labels_df)}, 3)")
-    ok_all = complete_mask(clinical)
+    require, drop = tuple(require), tuple(drop)
+    if "nihss" not in require:
+        raise ValueError("NIHSS is required: a clinical baseline without severity is not one")
+    if "nihss" in drop or set(require) & set(drop):
+        raise ValueError(f"a variable cannot be both required and dropped (require={require}, drop={drop})")
+    use = [c for c in CLINICAL_COLUMNS if c not in drop]
+    ok_all = keep_mask(clinical, require)
+    C_use = clinical[:, _columns(use)]
+    if allow_missing is None:
+        allow_missing = classifier in NAN_NATIVE
+    if not allow_missing and not np.isfinite(C_use[ok_all]).all():
+        raise ValueError(f"classifier {classifier!r} is not known to take missing values, and a kept "
+                         f"patient lacks one of {use}: require it, drop it, or pass allow_missing")
+    i_age, i_sex = CLINICAL_COLUMNS.index("age"), CLINICAL_COLUMNS.index("sex")
     fit = gr._fit_predict_one_model if learner == "one" else gr._fit_predict_two_model
     deficits = list(deficits) if deficits is not None else list(range(1, 17))
     files = labels_df["filename"].astype(str).to_numpy()
@@ -173,9 +264,12 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
             idx_tr, idx_te = np.asarray(tr_idx)[mask_tr], np.asarray(te_idx)[mask_te]
             keep_tr, keep_te = ok_all[idx_tr], ok_all[idx_te]
             base = {"deficit": name, "fold": k, "classifier": classifier, "learner": learner,
+                    "require": "+".join(require), "dropped_vars": "+".join(drop),
                     "n_enrolled_eval": int(len(idx_te)),
                     "n_eval": int(keep_te.sum()),
                     "n_dropped_eval": int((~keep_te).sum()),
+                    "n_missing_age_eval": int((~np.isfinite(clinical[idx_te[keep_te], i_age])).sum()),
+                    "n_missing_sex_eval": int((~np.isfinite(clinical[idx_te[keep_te], i_sex])).sum()),
                     "n_enrolled_train": int(len(idx_tr)),
                     "n_train": int(keep_tr.sum()),
                     "n_dropped_train": int((~keep_tr).sum()),
@@ -185,9 +279,9 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                     "n_arm0_train_enrolled": int((W == 0).sum()), **scenario}
             skip = None
             if keep_tr.sum() < gr.MIN_N:
-                skip = "complete-case training side below MIN_N"
+                skip = "kept training side below MIN_N"
             elif not keep_te.any():
-                skip = "no complete-case evaluation patient"
+                skip = "no kept evaluation patient"
             elif base["n_arm1_train"] == 0 or base["n_arm0_train"] == 0:
                 skip = "an arm is empty after the restriction"
             if skip:
@@ -197,7 +291,7 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                                            + list(files[idx_te[keep_te]])).encode()).hexdigest()
             Wk, Yk, tk = W[keep_tr], Y[keep_tr], true_ITE[keep_te]
             Ztr, Zte = Z_tr_all[mask_tr][keep_tr], Z_te_all[mask_te][keep_te]
-            Ctr, Cte = clinical[idx_tr[keep_tr]], clinical[idx_te[keep_te]]
+            Ctr, Cte = C_use[idx_tr[keep_tr]], C_use[idx_te[keep_te]]
             for which in feature_sets:
                 Xtr, Xte = _features(which, Ztr, Ctr), _features(which, Zte, Cte)
                 p1, p0 = fit(Xtr, Wk, Yk, Xte, classifier)
@@ -222,9 +316,11 @@ def per_trial(results, split: str, metric: str = "pehe_paper"):
         done = sub[sub["skipped"] == ""]
         row = {"split": split, "deficit": name,
                "n_enrolled": int(firsts["n_enrolled_eval"].sum()),
-               "n_complete": int(firsts["n_eval"].sum()),
+               "n_kept": int(firsts["n_eval"].sum()),
                "n_dropped": int(firsts["n_dropped_eval"].sum()),
-               "train_n_complete_per_fold": float(firsts["n_train"].mean()),
+               "n_kept_missing_age": int(firsts["n_missing_age_eval"].sum()),
+               "n_kept_missing_sex": int(firsts["n_missing_sex_eval"].sum()),
+               "train_n_kept_per_fold": float(firsts["n_train"].mean()),
                "train_arm1_per_fold": float(firsts["n_arm1_train"].mean()),
                "train_arm0_per_fold": float(firsts["n_arm0_train"].mean()),
                "folds_scored": int(done["fold"].nunique()),

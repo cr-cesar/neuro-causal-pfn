@@ -1,5 +1,6 @@
-"""Clinical baseline (secondary analysis of 11 Dec): complete-case filter,
-counts, the three fits on the same patients, and the table loader.
+"""Clinical baseline (secondary analysis of 11 Dec, keep rule amended 12 Dec):
+which patients are kept, counts, the three fits on the same patients, the
+rule chosen from counts alone, and the table loader.
 
 TabPFN is not needed offline: the fits use ``sk_test``, a small sklearn
 random forest registered under the classifier interface. TEST-ONLY: it
@@ -47,7 +48,7 @@ def test_complete_case_counts(sk_test):
     labels, Z, C, miss = _cohort()
     folds = gr.image_folds(len(labels), 5)
     res = cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
-                                        deficits=[1], classifier=sk_test)
+                                        deficits=[1], classifier=sk_test, require=cb.CLINICAL_COLUMNS)
     done = res[res["skipped"] == ""]
     assert set(done["features"]) == set(cb.FEATURE_SETS)
     firsts = res.drop_duplicates("fold")
@@ -61,13 +62,14 @@ def test_complete_case_counts(sk_test):
         assert r.n_arm1_train_enrolled + r.n_arm0_train_enrolled == r.n_enrolled_train
     t = cb.per_trial(res, "receptor")
     assert t.loc[0, "n_enrolled"] == len(labels) and t.loc[0, "n_dropped"] == int(miss.sum())
+    assert t.loc[0, "n_kept_missing_age"] == 0 and t.loc[0, "n_kept_missing_sex"] == 0
 
 
 def test_three_fits_use_the_same_patients_and_the_primary_trial(sk_test):
     labels, Z, C, miss = _cohort()
     folds = gr.image_folds(len(labels), 5)
     res = cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
-                                        deficits=[1], classifier=sk_test)
+                                        deficits=[1], classifier=sk_test, require=cb.CLINICAL_COLUMNS)
     done = res[res["skipped"] == ""]
     per_fold = done.groupby("fold").agg(md5=("subset_md5", "nunique"), n_tr=("n_train", "nunique"),
                                         n_te=("n_eval", "nunique"), k=("features", "size"))
@@ -88,7 +90,7 @@ def test_clinical_carrying_the_effect_beats_noise_latents(sk_test):
     labels, Z, C, _ = _cohort(n=300)
     folds = gr.image_folds(len(labels), 5)
     res = cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
-                                        deficits=[1], classifier=sk_test)
+                                        deficits=[1], classifier=sk_test, require=cb.CLINICAL_COLUMNS)
     t = cb.per_trial(res, "receptor")
     assert t.loc[0, "pehe_paper_clinical"] < t.loc[0, "pehe_paper_latents"] - 0.1
     # two splits -> paired comparisons over trials and over split means
@@ -118,3 +120,56 @@ def test_load_clinical_table_by_filename_and_by_id(tmp_path):
         cb.load_clinical_table(str(bad), files)
     with pytest.raises(NotImplementedError):
         cb.CLINICAL_SOURCES["soop"]("x", files)
+
+
+def test_default_keeps_every_patient_with_nihss_and_passes_missing_as_missing(sk_test):
+    labels, Z, C, miss = _cohort()
+    folds = gr.image_folds(len(labels), 5)
+    no_nihss = ~np.isfinite(C[:, 0])
+    # the TEST-ONLY forest takes nan (scikit-learn >= 1.4), as TabPFN-3.5 does
+    res = cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
+                                        deficits=[1], classifier=sk_test, allow_missing=True)
+    t = cb.per_trial(res, "receptor")
+    assert t.loc[0, "n_dropped"] == int(no_nihss.sum())
+    assert t.loc[0, "n_kept"] == len(labels) - int(no_nihss.sum())
+    assert t.loc[0, "n_kept_missing_age"] == int((~np.isfinite(C[:, 1]) & ~no_nihss).sum())
+    assert t.loc[0, "n_kept_missing_sex"] == int((~np.isfinite(C[:, 2]) & ~no_nihss).sum())
+    done = res[res["skipped"] == ""]
+    assert set(done["require"]) == {"nihss"} and set(done["d_in"]) == {3, 6}
+    assert (done.groupby("fold")["subset_md5"].nunique() == 1).all()   # latents on the same patients
+
+
+def test_missing_values_refused_for_an_estimator_that_does_not_take_them(sk_test):
+    labels, Z, C, _ = _cohort()
+    folds = gr.image_folds(len(labels), 5)
+    with pytest.raises(ValueError, match="missing values"):
+        cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
+                                      deficits=[1], classifier=sk_test)
+    with pytest.raises(ValueError, match="NIHSS is required"):
+        cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds,
+                                      deficits=[1], classifier=sk_test, require=("age",))
+    # the fallback: age required, sex dropped -> latents 3, clinical 2, both 5; no nan reaches the fit
+    res = cb.evaluate_clinical_baseline(Z, C, labels, {1: _fake_pair()}, SCEN, folds, deficits=[1],
+                                        classifier=sk_test, require=("nihss", "age"), drop=("sex",))
+    done = res[res["skipped"] == ""]
+    assert set(done["d_in"]) == {3, 2, 5} and set(done["dropped_vars"]) == {"sex"}
+    assert cb.NAN_NATIVE == {"tabpfn"}
+
+
+def test_option_counts_and_rule_from_counts_alone():
+    C = np.array([[1, 50, 1], [2, np.nan, 0], [3, 60, np.nan], [np.nan, 70, 1], [4, 80, 0]], float)
+    assert cb.option_counts(C) == {"nihss": 4, "nihss+age": 3, "nihss+sex": 3, "nihss+age+sex": 2}
+    assert cb.option_counts(C, rows=[0, 1])["nihss+age"] == 1
+    assert cb.choose_rule(cb.option_counts(C), nan_native=True)[:2] == (("nihss",), ())
+    # 100 with NIHSS; age loses 10 % (kept, <= 20 %); sex then loses 4 % (kept, <= 5 %)
+    c = {"nihss": 100, "nihss+age": 90, "nihss+sex": 96, "nihss+age+sex": 86}
+    assert cb.choose_rule(c, nan_native=False)[:2] == (("nihss", "age", "sex"), ())
+    # sex loses 6 % -> dropped
+    c = {"nihss": 100, "nihss+age": 90, "nihss+sex": 94, "nihss+age+sex": 84}
+    assert cb.choose_rule(c, nan_native=False)[:2] == (("nihss", "age"), ("sex",))
+    # age loses 25 % -> dropped; sex judged without age: 100 -> 97, kept
+    c = {"nihss": 100, "nihss+age": 75, "nihss+sex": 97, "nihss+age+sex": 70}
+    assert cb.choose_rule(c, nan_native=False)[:2] == (("nihss", "sex"), ("age",))
+    # exactly at the limits: kept
+    c = {"nihss": 100, "nihss+age": 80, "nihss+sex": 95, "nihss+age+sex": 75}
+    assert cb.choose_rule(c, nan_native=False)[:2] == (("nihss", "age", "sex"), ())
