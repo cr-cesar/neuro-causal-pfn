@@ -33,6 +33,18 @@ a 10 % inner split of the maps it trains on, drawn before training from the
 recorded seed, scored in eval mode on fixed batches; the exported code
 is the disconnectome encoder's 50 outputs (``export_latent``), checked to be
 trained; every term logged per epoch.
+
+V6b (amendment A2, approved 11 Dec 2026) is V7's twin with only the objective
+changed: the same two encoders (lesion and disconnectome), inputs, labels,
+epochs, batch size, optimiser, data path, checkpoint rule and exported code,
+but the y-aware loss is replaced by a squared-error regression head g on the
+standardised (NIHSS, age) (``loss.objective = "regression"``). g is a linear
+layer (V6's head, with one output per label), shared by both encoders as V7's
+projection head is, so each patient's two codes are scored against its labels:
+
+  L = (1 / 2Bk) sum_i sum_{v in {lesion, disconnectome}} || y_i - g(f_v(x_i^v)) ||^2
+
+The checkpoint kept is the epoch with the lowest L on the inner split.
 """
 from typing import Dict
 
@@ -71,7 +83,8 @@ def full_config() -> Dict:
                  "resolution": [96, 112, 96], "val_frac": 0.1},
         "model": {"zdim": 50, "channels": list(E1BIN_CHANNELS), "backbone": E1BIN_BACKBONE,
                   "proj_dim": 128, "rebuild": False},
-        "loss": {"tau": 0.1, "sigma": 1.0, "views": "none",
+        "loss": {"objective": "yaware",      # "regression" = V6b (amendment A2)
+                 "tau": 0.1, "sigma": 1.0, "views": "none",
                  "rebuild_weight": "init", "init_batches": 10},
         "train": {"batch_size": 16, "epochs": 32, "lr": 1e-4},
         "device": "auto",
@@ -80,13 +93,32 @@ def full_config() -> Dict:
     }
 
 
+OBJECTIVES = ("yaware", "regression")
+
+
+def objective_of(cfg) -> str:
+    obj = cfg["loss"].get("objective", "yaware")
+    if obj not in OBJECTIVES:
+        raise ValueError(f"loss.objective must be one of {OBJECTIVES}, not {obj!r}")
+    return obj
+
+
 class YAwareModel(nn.Module):
+    """V7's network. With ``objective = "regression"`` (V6b) the projection
+    head is replaced by a linear regression head with ``n_labels`` outputs;
+    the encoders are built first and identically, so for one seed V6b and V7
+    start from the same encoder weights."""
+
     def __init__(self, in_shape, zdim=50, channels=E1BIN_CHANNELS, backbone=E1BIN_BACKBONE,
-                 proj_dim=128, rebuild=False):
+                 proj_dim=128, rebuild=False, objective="yaware", n_labels=2):
         super().__init__()
+        self.objective = objective
         self.enc_lesion = FlatEncoder(1, channels, zdim, in_shape, backbone)
         self.enc_disco = FlatEncoder(1, channels, zdim, in_shape, backbone)
-        self.head = nn.Sequential(nn.Linear(zdim, zdim), nn.ReLU(inplace=True), nn.Linear(zdim, proj_dim))
+        if objective == "regression":
+            self.head = nn.Linear(zdim, n_labels)
+        else:
+            self.head = nn.Sequential(nn.Linear(zdim, zdim), nn.ReLU(inplace=True), nn.Linear(zdim, proj_dim))
         self.dec = Decoder3D(1, channels, zdim, self.enc_disco.feat_shape, in_shape) if rebuild else None
 
     def forward(self, disco, lesion):
@@ -118,8 +150,11 @@ def _labelled(cfg):
 
 def _terms(model, disco, lesion, y, cfg):
     p_l, p_d, logits = model(disco, lesion)
-    con = yaware_loss(torch.cat([p_l, p_d]), torch.cat([y, y]),
-                      sigma=cfg["loss"]["sigma"], tau=cfg["loss"]["tau"])
+    if model.objective == "regression":         # V6b: squared error on the standardised labels
+        con = torch.mean((torch.cat([p_l, p_d]).float() - torch.cat([y, y]).float()) ** 2)
+    else:
+        con = yaware_loss(torch.cat([p_l, p_d]), torch.cat([y, y]),
+                          sigma=cfg["loss"]["sigma"], tau=cfg["loss"]["tau"])
     if logits is None:
         return con, None, None
     return con, mse_recon_loss(logits.float(), disco), contour_loss(logits.float(), disco)
@@ -153,6 +188,10 @@ def run_yaware(cfg: Dict):
     if cfg["loss"].get("views", "none") != "none":
         raise ValueError("V7/V8 use the maps themselves as views (views = 'none'): every "
                          "Phase 1 augmentation moves the coverages")
+    objective = objective_of(cfg)
+    if objective == "regression" and bool(cfg["model"].get("rebuild", False)):
+        raise ValueError("V6b (objective = 'regression') has no rebuild term: amendment A2 "
+                         "twins V7 only")
     set_seed(cfg["seed"])
     device = resolve_device(cfg)
     amp = use_amp(cfg, device)
@@ -172,9 +211,14 @@ def run_yaware(cfg: Dict):
     val_loader = loader(Subset(dataset, va_idx), bs, False, device, workers)
     m = cfg["model"]
     rebuild = bool(m.get("rebuild", False))
-    name = "yaware_rebuild" if rebuild else "yaware"
-    log_runtime("V8 y-aware + rebuild" if rebuild else "V7 y-aware", device, amp)
-    model = YAwareModel(in_shape, m["zdim"], m["channels"], m["backbone"], m["proj_dim"], rebuild).to(device)
+    if objective == "regression":
+        name, term, what = "regression", "mse_labels", "V6b regression on NIHSS and age"
+    else:
+        name, term = ("yaware_rebuild" if rebuild else "yaware"), "yaware"
+        what = "V8 y-aware + rebuild" if rebuild else "V7 y-aware"
+    log_runtime(what, device, amp)
+    model = YAwareModel(in_shape, m["zdim"], m["channels"], m["backbone"], m["proj_dim"], rebuild,
+                        objective, len(cfg["label_columns"])).to(device)
 
     weights = {}
     if rebuild:
@@ -212,7 +256,7 @@ def run_yaware(cfg: Dict):
                     total = con if mse is None else con + w * (mse + ctr)
                 if train:
                     optim_step(total, opt, scaler)
-                p = {"yaware": float(con.detach()), "total": float(total.detach())}
+                p = {term: float(con.detach()), "total": float(total.detach())}
                 if mse is not None:
                     p.update({"mse": float(mse.detach()), "contour": float(ctr.detach()),
                               "rebuild_weighted": float((w * (mse + ctr)).detach())})
@@ -228,8 +272,8 @@ def run_yaware(cfg: Dict):
             va = run_epoch(val_loader, False)
         history.append(dict(tr, epoch=epoch + 1, val=va, rebuild_weight=w))
         write_history(cfg["out_dir"], name, history)
-        log.info("epoch %d/%d  train=%.4f (y-aware %.4f)  val=%.4f", epoch + 1, epochs,
-                 tr["total"], tr["yaware"], va["total"])
+        log.info("epoch %d/%d  train=%.4f (%s %.4f)  val=%.4f", epoch + 1, epochs,
+                 tr["total"], term, tr[term], va["total"])
         keeper.update(epoch, va["total"], {"state_dict": model.state_dict(), "cfg": cfg,
                                            "standardiser": std.to_dict(), "counts": counts,
                                            "term_weights": weights}, tracker.trained(model))

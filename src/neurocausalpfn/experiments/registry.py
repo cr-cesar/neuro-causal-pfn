@@ -395,7 +395,7 @@ REGISTRY: List[Experiment] = [
         eid="V7", arm="Phase1b", title="y-aware contrastive on NIHSS and age",
         what_changes="objective: E1-bin's rebuild -> y-aware contrastive (Dufumier 2021) on "
                      "standardised NIHSS and age; views = a patient's lesion mask and disconnectome",
-        baseline="V1 (E1-bin on all sites); registered twin V6 (amendment A2: V6b)",
+        baseline="V1 (E1-bin on all sites); registered twin V6b (amendment A2)",
         variant="two E1-bin encoders (lesion, disconnectome; last feature map flattened, "
                 "50 outputs), a shared two-layer projection head, RBF kernel on the "
                 "standardised (NIHSS, age), tau 0.1; no augmentation; 32 epochs; "
@@ -405,6 +405,24 @@ REGISTRY: List[Experiment] = [
                 "epochs": 32, "tau": 0.1, "sigma": 1.0, "rebuild": False},
         notes="Design document of 8 Dec 2026, Sections 5.2, 8.3 and 9.1. Needs a label "
               "file (id,nihss,age); trains only on the maps with both labels.",
+    ),
+    Experiment(
+        eid="V6b", arm="Phase1b", title="V7's twin: regression on NIHSS and age (amendment A2)",
+        what_changes="V7 with its objective only changed: y-aware contrastive -> squared error "
+                     "of a linear regression head on the standardised NIHSS and age",
+        baseline="V7 (same encoders, inputs, labels, epochs, batch, optimiser, data path, "
+                 "checkpoint rule and exported code)",
+        variant="V7's two E1-bin encoders (lesion, disconnectome; last feature map flattened, "
+                "50 outputs) and a linear head g shared by both, as V7's projection head is; "
+                "loss = mean over both views of (y - g(f(x)))^2 on the standardised "
+                "(NIHSS, age); 32 epochs; checkpoint by the Phase 1b rule; exports the "
+                "disconnectome encoder's code.",
+        tiers=("T4",), entry="phase1b",
+        params={"kind": "yaware", "objective": "regression", "label_columns": ["nihss", "age"],
+                "zdim": 50, "epochs": 32, "rebuild": False},
+        notes="Amendment A2, approved by César on 11 Dec 2026 (setting 18): V6b uses V7's "
+              "two encoders with a regression head on NIHSS and age, so only the objective "
+              "differs from V7. Needs a label file (id,nihss,age).",
     ),
     Experiment(
         eid="V8", arm="Phase1b", title="V7 plus a rebuild of the disconnectome",
