@@ -8,6 +8,10 @@ random numbers is unchanged, text and behaviour (test_draft10.py checks the 16 c
 refused while RULE_C is None: the registration leaves the points of RULE_C_QUESTIONS open, and the code does not
 choose them.
 
+DRAFT 11 (18 Dec 2026): RULE_C holds Cesar's decisions of 18 Dec 2026, 20:17 London (board), which answer the five
+points of RULE_C_QUESTIONS (RULE_C_ANSWERS; one recorded amendment, RULE_C_AMENDMENT). Nothing else in this module
+changes: the 16 and the 30 cells already run read exactly the code they ran with (test_draft11.py).
+
 What it holds, for the 16 cells of protocol section 8 ("If the budget is cut to a third"):
 
 - The five sharpness levels S0 to S4 of the two halves (structure H) at a threshold t (3, 5 or 8 %):
@@ -254,7 +258,7 @@ CELLS33 = tuple(CELL_BY_NAME[n] for n in (
 # --------------------------------------------------------------------------- structure C: the grid's reading
 # The registration (protocol section 2.2, row C) fixes alpha, beta, the headroom, the two forms and the matching of the
 # scale to H-S0-T5 (coverage_score_rule.py). It leaves the points below open. Each is a field of RuleCSpec without a
-# default; RULE_C stays None until Cesar answers, and until then no C cell runs (cells_from_names refuses them).
+# default; RULE_C stayed None until Cesar answered (draft 10); draft 11 sets it below (RULE_C_ANSWERS).
 RULE_C_SETTLED = (
     "alpha 0.25 and beta 0.30, the midpoints of the class's ranges (protocol 2.2, row C)",
     "effect headroom on: c <= (1 - alpha) / beta = 2.5 (row C)",
@@ -334,7 +338,68 @@ class RuleCSpec:
                 "read_md5": src(self.read), "disc_frac_md5": src(self.disc_frac)}
 
 
-RULE_C: Optional[RuleCSpec] = None       # draft 10: open (RULE_C_QUESTIONS); filled only by a registered answer
+# --------------------------------------------------------------------------- structure C: the decided reading
+# Draft 11. Cesar's decisions of 18 Dec 2026, 20:17 London (board; his 20:21 change only says to run now), on the five
+# points above, fixed before any rule C result was seen. One answer per question, in the words of the decision.
+RULE_C_ANSWERS = {
+    "Q1": "the trial's own network only: half A (treatment 1) for the treated arm's score S_A, half B (treatment 0) "
+          "for the control arm's score S_B, fixed weights (one network, weight 1), no random draw; D, the "
+          "disruption score, is how much of the trial's whole network is damaged: the covered voxels of both halves "
+          "over the network's voxels (read_own_network)",
+    "Q2": "scale_pool 'trial_validation': the 95th percentile of each score over the trial's enrolled validation "
+          "images; never the listing (UCLH test folds)",
+    "Q3": "target_scope 'pehe0', target_rows 'trial_validation': one scale c for all 32 trials, matched to the spread "
+          "of the true effects (the error of predicting no effect, M-0's PEHE as section 5 aggregates it) of the "
+          "reference cell H-S0-T5, never to an estimator's error; discrete_scale 'own_match' (the discrete form gets "
+          "its own c); on_cap 'cap': the headroom cap is kept and the shortfall recorded (rule_c.json summary)",
+    "Q4": "the discrete form as the theory defines it: one susceptible fraction per arm, cut at the (1 - frac) "
+          "quantile of the arm's scaled score over the trial's enrolled validation images (the class's direction, "
+          "coverage_score_rule.discrete_threshold); the theory draws frac per process from a range and does not fix "
+          "it, so frac is the share of the trial's enrolled validation images that the 5 % step makes susceptible "
+          "for that half (frac_step_share). Recorded as an amendment (RULE_C_AMENDMENT)",
+    "Q5": "m_a_inputs 'continuous': the truth-fed fit (rung a, and the S-learner on the true quantities, M-b) "
+          "receives the continuous scaled scores D, S_A, S_B, as it receives the continuous coverage in the other "
+          "cells",
+}
+RULE_C_AMENDMENT = (
+    "Amendment to protocol section 2.2, row C (Cesar, 18 Dec 2026, decision 4): the registered sentence 'that quantile "
+    "set to the share of enrolled lesions with a half above 5 %' is degenerate (that share is 1 by the enrolment rule). "
+    "It is replaced by: per arm, a fraction frac of the trial's enrolled validation images is susceptible, cut at the "
+    "(1 - frac) quantile of that arm's scaled score over the same images, with frac the share of those images whose "
+    "half is above 5 % by voxel count (the 5 % step's share for that half). A half that no image covers above 5 % "
+    "makes no image susceptible to that arm.")
+
+
+def read_own_network(cov, vols, j1, j0):
+    """Q1, decided (RULE_C_ANSWERS): the raw scores of one trial's rows from its own network only. ``cov`` [n, 64]
+    coverage of every half (columns of the coverage cache), ``vols`` [64] the halves' voxel counts, ``j1``/``j0`` the
+    trial's half of treatment 1 (A) and 0 (B). Returns (d_raw, sa_raw, sb_raw): D the whole network's covered
+    fraction, (c_A v_A + c_B v_B) / (v_A + v_B); S_A = c_A; S_B = c_B. Fixed weights: no draw."""
+    cov = np.asarray(cov, dtype=np.float64)
+    ca, cb = cov[:, j1], cov[:, j0]
+    va, vb = float(vols[j1]), float(vols[j0])
+    if va <= 0 or vb <= 0:
+        raise ValueError("a half of the trial's network has no voxels")
+    return (ca * va + cb * vb) / (va + vb), ca, cb
+
+
+def frac_step_share(ctx):
+    """Q4, decided (RULE_C_ANSWERS, RULE_C_AMENDMENT): per arm, the share of the trial's enrolled validation images
+    whose half is above 5 % by voxel count (step_hits at the enrolment threshold) -> (frac_A, frac_B). ``ctx`` as
+    RuleCSpec says: cov, vols, trials, i, rows (trial -> boolean row mask), is_val (boolean over the listing)."""
+    _, _, j1, j0 = ctx["trials"][ctx["i"]]
+    r = np.asarray(ctx["rows"](ctx["i"]), dtype=bool) & np.asarray(ctx["is_val"], dtype=bool)
+    if not r.any():
+        raise ValueError(f"trial {ctx['i']} enrols no validation image: no susceptible fraction")
+    cov, vols = ctx["cov"], ctx["vols"]
+    return (float(step_hits(cov[r, j1], vols[j1], ENROL_T).mean()),
+            float(step_hits(cov[r, j0], vols[j0], ENROL_T).mean()))
+
+
+RULE_C: Optional[RuleCSpec] = RuleCSpec(
+    name="Cesar, 18 Dec 2026, 20:17 London (board)", read=read_own_network, scale_pool="trial_validation",
+    target_scope="pehe0", target_rows="trial_validation", discrete_scale="own_match", on_cap="cap",
+    disc_frac=frac_step_share, m_a_inputs="continuous")
 
 
 def rule_c_open() -> bool:

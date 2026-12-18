@@ -313,10 +313,14 @@ def test_c_cells_stop_without_a_calibration_or_with_another_spec(rule_c_on, monk
         gr.run_cells(inp, [rg.CELL_BY_NAME["C-graded-bin"]], tg.registry(), [0], log=lambda *_: None)
 
 
-def test_rule_c_stays_closed_in_the_registered_code():
-    assert rg.RULE_C is None and len(rg.RULE_C_QUESTIONS) == 5
+def test_rule_c_is_decided_in_draft11_and_closed_when_unset(monkeypatch):
+    """Draft 11: RULE_C holds Cesar's answers (test_draft11.py tests each); with RULE_C unset the C cells still stop."""
+    assert rg.RULE_C is not None and len(rg.RULE_C_QUESTIONS) == 5 and len(rg.RULE_C_ANSWERS) == 5
+    monkeypatch.setattr(rg, "RULE_C", None)
     with pytest.raises(SystemExit):
         gr._rule_c_spec()
+    with pytest.raises(ValueError):
+        rg.cells_from_names(["C-graded-bin"])
 
 
 def test_the_rule_is_written_once():

@@ -10,6 +10,13 @@ commit 6391c6c). Structure C reads coverage_score_rule.py through rule_grid; its
 (CPU), which refuses to run while rule_grid.RULE_C is None (the open questions). Stage tables can join the 16 cells'
 files of their own commit (--cells16-dir, --cells16-commit) into tables49/.
 
+DRAFT 11 (18 Dec 2026): rule C is decided (rule_grid.RULE_C, Cesar 18 Dec 20:17), so stage rule_c and the three C
+cells run. calibrate_rule_c also records, per trial, the share of the pool each discrete threshold makes susceptible,
+and in its summary, per form, the target, the root mean square reached and the shortfall the headroom cap leaves. A
+half that no validation image covers above 5 % (susceptible fraction 0) makes no image susceptible to its arm. The
+error decomposition of Paper B (terms, shares, the paired bootstrap over the 32 trials, predictions 8 and 10) is
+decomposition.py, a CPU step over the cell files; it fits nothing.
+
 Settings (protocol sections 2 and 4): validation pseudo-folds only (extras_folds, clean context; 1,291 held-out
 images in 10 pseudo-folds, refused otherwise); 32 trials (16 networks x 2 splits); enrolment fixed at 5 % by voxel
 count; allocation 1:1 at random by common random numbers; R replicates of allocation and outcome; E1-bin (code id
@@ -80,7 +87,8 @@ N_PSEUDO = 10
 OUTCOME_FREE = ("M-a", "M-a'", "M-e", "M-eN")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE_FILES = ("rule_grid.py", "grid_measures.py", "grid_run.py", "bind_siena.py", "grid16_launch.sh",
-              "coverage_score_rule.py", "grid33_launch.sh")                        # draft 10: the last two added
+              "coverage_score_rule.py", "grid33_launch.sh",                        # draft 10: these two added
+              "decomposition.py")                                                  # draft 11
 DRAFT9_COMMIT = "6391c6c"          # siena's commit of draft 9, where the 16 cells ran (R from that run's R.json)
 # the test files travel with the code and are committed beside it; test outputs are not kept in this folder
 
@@ -263,9 +271,12 @@ def calibrate_rule_c(inp: Inputs, spec: rg.RuleCSpec) -> Dict:
         cal = {"scale_d": csr.pool_scale(d_p), "scale_sa": csr.pool_scale(sa_p), "scale_sb": csr.pool_scale(sb_p)}
         fa, fb = spec.disc_frac(dict(cov=inp.cov, vols=inp.vols, trials=inp.trials, i=i, rows=inp.trial_rows,
                                      is_val=is_val))
-        cal.update(frac_a=float(fa), frac_b=float(fb),
-                   thr_a=csr.discrete_threshold(csr.scaled(sa_p, cal["scale_sa"]), fa),
-                   thr_b=csr.discrete_threshold(csr.scaled(sb_p, cal["scale_sb"]), fb))
+        sa_ps, sb_ps = csr.scaled(sa_p, cal["scale_sa"]), csr.scaled(sb_p, cal["scale_sb"])
+        # draft 11: a fraction 0 (no pool image susceptible) cuts above every score; the class never draws 0
+        thr = lambda S, f: float("inf") if float(f) == 0.0 else csr.discrete_threshold(S, f)
+        cal.update(frac_a=float(fa), frac_b=float(fb), thr_a=thr(sa_ps, fa), thr_b=thr(sb_ps, fb))
+        cal.update(susceptible_a=float(csr.binarise(sa_ps, cal["thr_a"]).mean()),
+                   susceptible_b=float(csr.binarise(sb_ps, cal["thr_b"]).mean()), pool_n=int(len(pool)))
         # every enrolled row, scored as the truth will be; the step's tau on the same rows
         d_r, sa_r, sb_r = read(rows)
         D = csr.scaled(d_r, cal["scale_d"])
@@ -318,8 +329,21 @@ def calibrate_rule_c(inp: Inputs, spec: rg.RuleCSpec) -> Dict:
     capped = sorted({f"{p['key']}:{form}" for p in parts for form in rg.C_FORMS if p["cal"][f"capped_{form}"]})
     if capped and spec.on_cap == "stop":
         raise SystemExit(f"rule C: the headroom cap stops the match in {len(capped)} trial-forms (spec on_cap=stop)")
+    match = {}
+    for form in rg.C_FORMS:                                   # draft 11: the shortfall the cap leaves, per form
+        t = [p["cal"].get(f"target_rms_{form}") for p in parts]
+        a_ = [p["cal"].get(f"achieved_rms_{form}") for p in parts]
+        f_ = [p["cal"].get(f"factor_{form}") for p in parts]
+        one = lambda v: v[0] if len({round(float(x), 15) for x in v if x is not None}) == 1 else None
+        match[form] = dict(factor=one(f_), target_rms=one(t), achieved_rms=one(a_),
+                           shortfall=(None if one(t) is None or one(a_) is None else float(one(t) - one(a_))),
+                           trials_capped=sum(bool(p["cal"][f"capped_{form}"]) for p in parts))
     summary = {"trials": len(out), "capped": capped, "cap": csr.headroom_factor(), "alpha": csr.ALPHA,
-               "beta": csr.BETA}
+               "beta": csr.BETA, "match": match,
+               "frac_a_range": [min(p["cal"]["frac_a"] for p in parts), max(p["cal"]["frac_a"] for p in parts)],
+               "frac_b_range": [min(p["cal"]["frac_b"] for p in parts), max(p["cal"]["frac_b"] for p in parts)],
+               "susceptible_gap_max": max(max(abs(p["cal"]["susceptible_a"] - p["cal"]["frac_a"]),
+                                              abs(p["cal"]["susceptible_b"] - p["cal"]["frac_b"])) for p in parts)}
     return {"spec": spec.record(), "trials": out, "summary": summary}
 
 
