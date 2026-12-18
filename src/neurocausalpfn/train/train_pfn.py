@@ -313,6 +313,15 @@ def _build_prior(cfg: Dict, seed_offset: int = 0):
     it is built once and reused."""
     p = cfg["pfn"]
     pr = cfg.get("prior", {"kind": "synthetic"})
+    if pr.get("kind") == "toy_exact":
+        # the toy prior with a computable Bayes-optimal estimate (prior/toy_exact.py):
+        # simulated covariates only, no atlas, no cache, no augmentation
+        from ..prior.toy_exact import ToyExactPrior
+
+        prior = ToyExactPrior(d=int(pr.get("d", 50)), n_query=int(p["n_query"]),
+                              ctx_min=int(p["context_min"]), ctx_max=int(p["context_max"]),
+                              seed=int(cfg["seed"]) + seed_offset)
+        return prior, prior.d_x, True
     if pr.get("kind") in ("intersynth", "neuro_prior"):
         from ..prior.atlas import FunctionalAtlas
         from ..prior.cohort import NeuroPriorCohort, NeuroPriorInterSynth, build_synthetic_lesion_pool
@@ -432,6 +441,11 @@ def run_pfn(cfg: Dict):
         optim_step(loss, opt, scaler, params=model.parameters(), grad_clip=p["grad_clip"])
 
         history.append({"iter": it, "loss": float(loss.detach()), "n_ctx": n_ctx, "lr": lr_now})
+        if (it + 1) in (cfg.get("save_at") or ()) and (it + 1) < p["iters"]:
+            # intermediate checkpoints (toy-prior controls, 18 Dec): the error against updates
+            os.makedirs(cfg["out_dir"], exist_ok=True)
+            torch.save({"state_dict": model.state_dict(), "cfg": cfg, "iter": it + 1},
+                       os.path.join(cfg["out_dir"], f"pfn_it{it + 1}.pt"))
         if (it + 1) % cfg["log_every"] == 0 or it == 0:
             log.info("iter %d/%d  n_ctx=%d  loss=%.4f", it + 1, p["iters"], n_ctx, float(loss.detach()))
 
