@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from neurocausalpfn.train.train_pfn import reduced_config, run_pfn  # noqa: E402
 
 
-def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str) -> dict:
+def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str, attn: str = "masked") -> dict:
     cfg = reduced_config()
     cfg["seed"], cfg["out_dir"] = int(seed), out
     cfg["prior"] = {"kind": "toy_exact", "d": int(d), "augment": False}
@@ -38,6 +38,8 @@ def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str) -> dict
                       lr=2e-4, lr_schedule="constant", weight_decay=0.01, grad_clip=1.0,
                       context_min=256, context_max=3000, n_query=64, iters=int(iters),
                       curriculum=curriculum, both_arms=True, cate_weight=0.5, head_lo=-0.05, head_hi=1.05)
+    if attn != "masked":
+        cfg["pfn"]["attn"] = attn           # sdpa: the same attention with memory linear in the context
     cfg["amp"] = False                      # float32, as job J
     cfg["save_at"] = sorted({int(iters * f) for f in (0.125, 0.25, 0.5, 0.75)})
     return cfg
@@ -65,10 +67,11 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--iters", type=int, default=250000)
     ap.add_argument("--timing", action="store_true")
+    ap.add_argument("--attn", default=os.environ.get("TOY_ATTN", "masked"), choices=["masked", "sdpa"])
     a = ap.parse_args(argv)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    cfg = toy_config(a.d, a.curriculum, a.seed, a.iters, a.out)
+    cfg = toy_config(a.d, a.curriculum, a.seed, a.iters, a.out, a.attn)
     if a.timing:
         cfg["save_at"] = []
     os.makedirs(a.out, exist_ok=True)
@@ -76,7 +79,7 @@ def main(argv=None):
     model, history = run_pfn(cfg)
     secs = time.time() - t0
     n_params = sum(t.numel() for t in model.parameters())
-    info = dict(card_info(), d=a.d, curriculum=a.curriculum, seed=a.seed, iters=a.iters, timing=bool(a.timing),
+    info = dict(card_info(), attn=a.attn, peak_memory_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else None, d=a.d, curriculum=a.curriculum, seed=a.seed, iters=a.iters, timing=bool(a.timing),
                 seconds=round(secs, 1), gpu_hours=round(secs / 3600, 3), n_params=n_params,
                 seconds_per_1000_updates=round(1000 * secs / max(1, a.iters), 1),
                 last_loss=history[-1]["loss"], mean_loss_last_1000=sum(h["loss"] for h in history[-1000:]) / len(history[-1000:]))
