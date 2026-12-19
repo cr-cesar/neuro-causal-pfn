@@ -1,0 +1,28 @@
+# 18 Dec 2026: commit messages rewritten before publishing (attribution and session-link lines removed; personal email -> GitHub noreply). old new tree(same = identical files) subject
+83efa06d00032c29b58c32f5bafd99a700a1b655 6a3f6bdf089f58a5a0ba1cd034d87ea5961cd74a same Scenario grid, draft 11: rule C as Cesar decided it (18 Dec 2026, 20:17), and Paper B's error decomposition
+0534ac0c6b2c9ea12817e16a73a7123dd0919d28 f5b4330331576daf1fb8264bd1d4772214ca865b same Scenario grid, draft 10 moved into draft9/, where its code expects it
+d1f47ec70b83a9a94fc1f2cd82ea8f013df062ba 56fe88b24073f86fc2a2a71a4165bc0613a813ed same Scenario grid, draft 10 code (13 files and MD5SUMS.txt), registered unchanged
+6391c6cae7a7ba886176b876c5074d5fba883779 5301bfeb749345c9dbe3a5826b440dfaa93b4f5c same Scenario grid, draft 9 code: draft 8 plus the auditor's anchor-gate diff (Gladys, 2 Dec)
+6cbdaefff8cd7a846f926b8fee67d42f93d14340 a18c852432cba75837335bee1b1c5ef264971bd9 same Scenario grid, draft 8 code (nine files and MD5SUMS.txt), registered unchanged
+ef56c43b04266f07b717eac0fa934839a7282828 00e9c3ed13f6663b4c86b0d030ecf873ef60f082 same Scenario grid, draft 7 code (nine files and MD5SUMS.txt), registered unchanged
+eefb8a1af726875ca765afd8ab8fbc36295763d3 8a2341d653a56ff66092d92fcf028f4949abd68a same Scenario grid, draft 6 code (nine files and MD5SUMS.txt), registered unchanged
+adc4b841a7aa1b0ab0448c5c3be66a4655df03b1 9a2798f41b307772bbc37365aa59055da1151eee same Scenario grid, draft 5 code (nine files and MD5SUMS.txt), registered unchanged
+292a4a493410d73b9f13f0ce68399feb8a487172 377c34b16e3fdc5a009c73415f90dce6475172c7 same Scenario grid, draft 4 code (nine files), registered unchanged
+3c461defc76087f2184392af269bba33da28034f be32279e645bce852d6fc783e3d7fb337c56e971 same Scenario grid, draft 3 code (nine files), registered unchanged
+17c899f93778eafa376cb9422d9b1c429269597f 66ea2f44b94dc8679dabc63a8521941b9bac1fc5 same Scenario grid request, revision 2, registered unchanged (sha256 78043cce86ad...)
+74cb53f452b7ac099a6dd04dcfb50563127fa591 7c48f4e6733caa35bad07272e2a047e02dac9613 same Request from the auditor: analysis 5, wide-prior checkpoints (registered, as uploaded, unchanged)
+b70a030bcbca7c47d7cd03e04ea1cca6b9fd0aca efbd5a8b91595b1020e3e5044b5a0d20975feda4 same Request of 13 Nov (Cesar), items 2b and 4: side test in KCH and the Dice check (counts only)
+a39e09a2a329efa6951345556aecebf53e722bcc 701956b001daa86e70437dce8dd12b2ac0745039 same Request of 13 Nov (Cesar), item 3: rung-d tables for Brainnetome-246 beside rungs c and e
+c658893c097f26dd54bcaa6ee07abd0421bc2b63 21b707cf1b8fafe74d5f5d03bed4915f13e25ad6 same bn_diagnostic: thresholds keyed by integer treatment; a5_tables (exploratory) for the wide-prior variants
+3ce5a45135bb9cd9a7b187e79d05d1d5834b84a4 b810b9e07ae629e967cd45d2ce9c25c1ce85c096 same Request of 13 Nov (Cesar), items 2a and 3: header table, Brainnetome-246 resampling, diagnostic and rung-d launcher
+1a25a181f31992eb106e832edfdee546caef76e2 d8925e6668352982f744fa0f49f8e1e30b26d30d same Analysis 5 (exploratory): decision note, fixed before any F3 score is opened
+c5215e62a9379360f5438f395248e6aba6306080 275acecd52f710b1896ad6082c9a937fbad815c6 same Brief 13 analysis 4: tables, Kendall tau of the DR risk, and the reading
+9840b768ef50250e834796f033c739d1cb4dc3f3 d734ad7f58f5f4c68fcefc33fa31a4f8efec2d44 same Brief 13 analysis 2: tables and the reading (per rule; null rule)
+fde5d7cfc37b07c9152424ee6935dc44a99a0b8c e41fa8fa9e2870319c145a235c0e5c6cea61be12 same Request from the auditor: Cesar's four decisions of 13 Nov 2026, as uploaded (unchanged)
+79505057af1fb349287f4234f3fc037cc23945e3 fd7a80025c9cf2d5e3dacf0e4d19a98f15a1d3ab same Brief 13 analysis 5: launcher and job list for the wide-prior checkpoints on the weak-data cells
+fc7a2eb4d4e79591c41700cce01f746ff3ad2b28 20b907d687e5bbf2432b59ff1400dbeff1bbef10 same b13_rules: mean and SD of the estimated effect per row (null rule: does an estimator report an effect)
+4019a240441f608fda99932a0d68c4f6779e426b 724d8dbdbfeb4ff97345ff80bc543eb89ddb565c same Brief 13 C3: second rule family (volume and centroid; threshold, graded, null)
+3f30e82c3cc3daad466a0552edd9372c9e29cc0e 30f8c5013972f05107679f6c58d39851dc09e58a same b13_features: write meta.json beside the feature reps (the scorer reads it)
+3dac4f68ee076464b78df410063f3f890db3cb4c 4c19b5cbbe3bd36b2078f9e11f0717fd477114a2 same Brief 13 C2: anatomical feature sets and the oracle fitted to the true effect
+112103675ea9b7eb40f54050bf34608665958280 5d3161fb6b15c79330a9b54bc8f4f11cf0fe977b same Brief 13 C4 and logging: arm-balanced context draws for every estimator
+9a6b2c0e6d2df2bb6bc309e24b53ff2132f0ce30 71cbe17e96eda1b53613b3d9f0d5d188f6181b72 same dr_learner: cross-fitted doubly robust learner and risk (Brief 13 step 0)

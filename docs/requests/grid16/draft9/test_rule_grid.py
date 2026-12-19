@@ -173,14 +173,14 @@ def test_the_16_cells_in_the_order_of_section_8():
     assert rg.CELL_BY_NAME["H-S0-T5-cont"].truth_key == rg.CELL_BY_NAME["H-S0-T5-bin"].truth_key
 
 
-def test_other_cells_are_refused():
+def test_other_cells_are_refused(monkeypatch):
     """Draft 10: the 49 cells of section 2.3 are accepted (draft 9 refused H-S2-T3-bin); nothing else is, and the C
-    cells are refused while rule C is open."""
+    cells are refused while rule C is open (draft 11 decides it; unset here to check the refusal)."""
     assert rg.cells_from_names(["H-S2-T3-bin"])[0] == rg.Cell("H", "S2", 0.03, "bin")
     for bad in ("H-S5-T5-bin", "H-S0-T4-bin", "V-S0-cont-x", "P-S1-cont", "N-ord", "C-graded-cont-2", "C-discrete-cont"):
         with pytest.raises(ValueError):
             rg.cells_from_names([bad])
-    assert rg.RULE_C is None
+    monkeypatch.setattr(rg, "RULE_C", None)
     for c in ("C-graded-bin", "C-discrete-bin", "C-graded-cont"):
         with pytest.raises(ValueError, match="RULE_C_QUESTIONS|Q1"):
             rg.cells_from_names([c])

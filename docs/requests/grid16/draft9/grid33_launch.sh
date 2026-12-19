@@ -42,7 +42,7 @@ H-S1-T8-bin H-S1-T8-cont H-S2-T8-bin H-S2-T8-cont H-S3-T8-bin H-S3-T8-cont H-S0-
 V-S1-bin V-S2-bin V-S3-bin P-S1-bin P-S2-bin P-S3-bin V-S0-cont V-S4-cont P-S0-cont P-S4-cont \
 N-cont \
 C-graded-bin C-graded-cont C-discrete-bin"
-CODE="rule_grid.py grid_measures.py grid_run.py bind_siena.py grid16_launch.sh coverage_score_rule.py grid33_launch.sh"
+CODE="rule_grid.py grid_measures.py grid_run.py bind_siena.py grid16_launch.sh coverage_score_rule.py grid33_launch.sh decomposition.py"
 
 # ---- the tree: clean, committed, recorded
 git -C "$HERE" rev-parse HEAD >/dev/null 2>&1 || { echo "$HERE is not in a git tree" >&2; exit 1; }

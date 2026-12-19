@@ -35,10 +35,10 @@ def _draft9_dir(tmp_path):
         d = str(tmp_path / "d9")
         os.makedirs(d, exist_ok=True)
         for f in D9_FILES:
-            r = subprocess.run(["git", "-C", HERE, "show", f"{gr.DRAFT9_COMMIT}:./{f}"], capture_output=True)
+            r = subprocess.run(["git", "-C", HERE, "show", f"{gr.DRAFT9_TREE_COMMIT}:./{f}"], capture_output=True)
             if r.returncode != 0:
                 if os.environ.get("GRID_ON_SIENA") == "1":
-                    pytest.fail(f"draft 9's {f} is not in this tree at {gr.DRAFT9_COMMIT}")
+                    pytest.fail(f"draft 9's {f} is not in this tree at {gr.DRAFT9_TREE_COMMIT}")
                 pytest.skip("draft 9 is not available here")
             open(os.path.join(d, f), "wb").write(r.stdout)
     for f in D9_FILES:
