@@ -90,6 +90,9 @@ CODE_FILES = ("rule_grid.py", "grid_measures.py", "grid_run.py", "bind_siena.py"
               "coverage_score_rule.py", "grid33_launch.sh",                        # draft 10: these two added
               "decomposition.py")                                                  # draft 11
 DRAFT9_COMMIT = "6391c6c"          # siena's commit of draft 9, where the 16 cells ran (R from that run's R.json)
+# Draft 11: the same commit after the message rewrite of 18 Dec 2026 (attribution lines removed before publishing;
+# identical tree, ../commit_map_rewrite_18dec.txt). Files of siena's run record DRAFT9_COMMIT; git show reads this.
+DRAFT9_TREE_COMMIT = "5301bfe"
 # the test files travel with the code and are committed beside it; test outputs are not kept in this folder
 
 
@@ -374,7 +377,7 @@ def same16(inp: Inputs, rg9, replicates: Sequence[int], seed: int = 0) -> Dict:
     return out
 
 
-def load_rule_grid_at(commit: str = DRAFT9_COMMIT, path: Optional[str] = None):
+def load_rule_grid_at(commit: str = DRAFT9_TREE_COMMIT, path: Optional[str] = None):
     """Draft 9's rule module as a separate module object: from ``path`` if given, else ``git show <commit>:./rule_grid.py``
     in this tree. Its import of nothing but numpy, hashlib and dataclasses is unchanged at 6391c6c."""
     import importlib.util
@@ -991,10 +994,10 @@ def main(argv=None):
 
     inp, files = load_inputs(a, prov)
     if a.stage == "same16":
-        res = same16(inp, load_rule_grid_at(DRAFT9_COMMIT), replicates=range(a.rep_start, a.rep_start + a.replicates),
+        res = same16(inp, load_rule_grid_at(DRAFT9_TREE_COMMIT), replicates=range(a.rep_start, a.rep_start + a.replicates),
                      seed=a.seed)
         prov["same16"] = dict(res, differing=res["differing"][:50], draws_differing=res["draws_differing"][:50],
-                              old_commit=DRAFT9_COMMIT)
+                              old_commit=DRAFT9_COMMIT, old_tree_commit=DRAFT9_TREE_COMMIT)
         json.dump(prov, open(os.path.join(a.out, "same16.json"), "w"), indent=1)
         print(json.dumps({k: v for k, v in res.items() if not isinstance(v, list)}))
         if not res["passed"]:
