@@ -221,3 +221,29 @@ def test_isotonic_pehe_recovers_a_monotone_distortion_but_not_a_shuffle():
     d2 = gr.effect_decomposition((1 + bad) / 2, (1 - bad) / 2, true)
     assert d2["pehe_paper_isotonic"] > 0.6
     assert np.isnan(gr.isotonic_pehe(np.zeros(6), np.ones(6)))
+
+
+def test_collect_preds_reproduces_every_row_and_scores_a_subset():
+    """Per-image predictions: each row's pehe_paper is recomputed exactly from
+    the records, the records cover each scored image once per cell, and the
+    collection changes nothing in the results."""
+    df = _labels(120)
+    pair = _fake_pair()
+    Z = np.random.default_rng(0).normal(size=(120, 4))
+    kw = dict(n_folds=4, deficits=[1], classifiers=["logistic_regression"], learners=("one", "two"))
+    preds = []
+    res = gr.evaluate_representation(Z, df, {1: pair}, gr.HEADLINE_SCENARIOS["ideal"],
+                                     collect_preds=preds, **kw)
+    ref = gr.evaluate_representation(Z, df, {1: pair}, gr.HEADLINE_SCENARIOS["ideal"], **kw)
+    pd.testing.assert_frame_equal(res, ref)
+    P = pd.DataFrame(preds)
+    assert {"filename", "deficit", "fold", "classifier", "learner", "analysis",
+            "y_true", "p1", "p0", "tau_hat"} <= set(P.columns)
+    assert len(P) == int(res["n_test"].sum())
+    assert not P.duplicated(["filename", "deficit", "classifier", "learner"]).any()
+    for _, r in res.iterrows():
+        cell = P[(P.deficit == r.deficit) & (P.fold == r.fold) & (P.classifier == r.classifier)
+                 & (P.learner == r.learner)]
+        s = gr.score_predictions(cell.p1.to_numpy(), cell.p0.to_numpy(), cell.y_true.to_numpy())
+        assert s["pehe_paper"] == pytest.approx(r.pehe_paper, abs=1e-12)
+        assert np.allclose(cell.tau_hat, cell.p1 - cell.p0)

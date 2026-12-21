@@ -767,7 +767,8 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             learners: Sequence[str] = ("one", "two"),
                             collect_sims: Optional[list] = None,
                             folds: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
-                            dr_folds: int = 5, dr_seed: int = 0):
+                            dr_folds: int = 5, dr_seed: int = 0,
+                            collect_preds: Optional[list] = None):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -787,6 +788,13 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     When ``collect_sims`` is a list, every simulated train slice is appended
     to it as records (filename, deficit, fold, y_true, W, Y, scenario) so the
     raw simulations with outcomes can be exported.
+
+    When ``collect_preds`` is a list, every scored image of every deficit,
+    fold, classifier and learner is appended to it as a record (filename,
+    deficit, fold, classifier, learner, analysis, y_true, p1, p0, tau_hat =
+    p1 - p0), so that any metric of ``score_predictions`` can be recomputed
+    later on a subset of the scored images, paired with the full set, without
+    refitting. The records change nothing in the returned results.
 
     ``folds`` overrides the default image-level KFold with an explicit list of
     (train_idx, test_idx) pairs, e.g. from :func:`group_folds`.
@@ -865,6 +873,14 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                     if strata_te is not None:
                         row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
                     results.append(row)
+                    if collect_preds is not None:
+                        p1a, p0a = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
+                        for fn, yt, a1, a0 in zip(sl_te["filename"], true_ITE, p1a, p0a):
+                            collect_preds.append({"filename": fn, "deficit": name, "fold": k,
+                                                  "classifier": cname, "learner": learner,
+                                                  "analysis": row["analysis"],
+                                                  "y_true": float(yt), "p1": float(a1),
+                                                  "p0": float(a0), "tau_hat": float(a1 - a0)})
     return pd.DataFrame(results)
 
 
