@@ -1,0 +1,296 @@
+{
+ "rule": "joint draw, C\u00e9sar, 22 Dec 2026; rule approved 11 Dec 2026 (see neurocausalpfn.phase1b.v11_groups)",
+ "draw": "joint",
+ "seed": 667738721,
+ "seed_source": "sha256('V11 groups 11 Dec 2026') mod 2**32",
+ "strong_threshold": 0.5,
+ "table_file": "v11_overlap_table.csv",
+ "table_md5": "f5446e0c4bfed11b37b9432d81b85513",
+ "n_strong_pairs": 16,
+ "per_split": {
+  "receptor": {
+   "clusters": [],
+   "fallback": false,
+   "strong_pairs_split": 0,
+   "choices_kept": 12870,
+   "choices_total": 12870
+  },
+  "genetics": {
+   "clusters": [],
+   "fallback": false,
+   "strong_pairs_split": 0,
+   "choices_kept": 12870,
+   "choices_total": 12870
+  }
+ },
+ "joint": {
+  "clusters": [
+   [
+    "receptor:1",
+    "genetics:1"
+   ],
+   [
+    "receptor:2",
+    "genetics:2"
+   ],
+   [
+    "receptor:3",
+    "genetics:3"
+   ],
+   [
+    "receptor:4",
+    "genetics:4"
+   ],
+   [
+    "receptor:5",
+    "genetics:5"
+   ],
+   [
+    "receptor:6",
+    "genetics:6"
+   ],
+   [
+    "receptor:7",
+    "genetics:7"
+   ],
+   [
+    "receptor:8",
+    "genetics:8"
+   ],
+   [
+    "receptor:9",
+    "genetics:9"
+   ],
+   [
+    "receptor:10",
+    "genetics:10"
+   ],
+   [
+    "receptor:11",
+    "genetics:11"
+   ],
+   [
+    "receptor:12",
+    "genetics:12"
+   ],
+   [
+    "receptor:13",
+    "genetics:13"
+   ],
+   [
+    "receptor:14",
+    "genetics:14"
+   ],
+   [
+    "receptor:15",
+    "genetics:15"
+   ],
+   [
+    "receptor:16",
+    "genetics:16"
+   ]
+  ],
+  "fallback": false,
+  "strong_pairs_split": 0,
+  "choices_kept": 12870,
+  "choices_total": 165636900
+ },
+ "groups": {
+  "A": {
+   "receptor": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ],
+   "genetics": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ]
+  },
+  "B": {
+   "receptor": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ],
+   "genetics": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ]
+  }
+ },
+ "train_networks": {
+  "V11a": {
+   "receptor": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ],
+   "genetics": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ]
+  },
+  "V11b": {
+   "receptor": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ],
+   "genetics": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ]
+  }
+ },
+ "held_out": {
+  "V11a": {
+   "receptor": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ],
+   "genetics": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ]
+  },
+  "V11b": {
+   "receptor": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ],
+   "genetics": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ]
+  }
+ },
+ "excluded": {
+  "V11a": {
+   "receptor": [],
+   "genetics": []
+  },
+  "V11b": {
+   "receptor": [],
+   "genetics": []
+  }
+ },
+ "excluded_why": {
+  "V11a": [],
+  "V11b": []
+ },
+ "decisive_networks": {
+  "V11a": {
+   "receptor": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ],
+   "genetics": [
+    3,
+    5,
+    6,
+    8,
+    9,
+    12,
+    13,
+    14
+   ]
+  },
+  "V11b": {
+   "receptor": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ],
+   "genetics": [
+    1,
+    2,
+    4,
+    7,
+    10,
+    11,
+    15,
+    16
+   ]
+  }
+ }
+}

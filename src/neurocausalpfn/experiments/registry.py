@@ -574,7 +574,8 @@ REGISTRY: List[Experiment] = [
         notes="Design document of 8 Dec 2026, Section 5.4.4; amendment A3 (signed). Needs the "
               "trial atlas folder (--atlas-dir). Its networks are group A of the groups file "
               "(phase1b.v11_groups, rule approved 11 Dec 2026, seed 667738721), drawn after the "
-              "overlap table and seed were posted; refuses until that file exists.",
+              "overlap table and seed were posted, jointly over both splits (César, 22 Dec 2026); "
+              "refuses until that file exists.",
     ),
     Experiment(
         eid="V11b", arm="Phase1b", title="Coverage head on network group B (amendment A3)",

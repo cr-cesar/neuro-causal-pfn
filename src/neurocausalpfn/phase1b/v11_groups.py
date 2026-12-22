@@ -29,7 +29,29 @@ Step 2, the draw (``draw_groups``, ``write_groups``). It refuses to run
       V11 run and for V1 alike. The flags are written with the groups.
     V11a trains on group A (both splits) and V11b on group B.
 
-The pick is ``sha256(f"{seed}:{split}") mod (number of kept choices)``: it
+Joint draw (César, Board, 22 Dec 2026, 09:50 and 10:12). The overlap check
+on the trial atlas (12 Dec, table md5 f5446e0c4bfed11b37b9432d81b85513)
+found no strong overlap within a split and 16 across the two splits
+(receptor network n with genetics network n, for every n). The per-split
+draw above would then split those pairs between the groups. The joint draw
+(``draw_groups(..., mode="joint")``, now the default) makes the same rule
+act on all 32 networks at once:
+    - Clusters are formed over the 32 networks, from every strong pair,
+      within and across the splits.
+    - Every pair (choice of 8 of the 16 receptor networks, choice of 8 of
+      the 16 genetics networks), listed in lexicographic order of the
+      receptor choice and then the genetics choice, that leaves every
+      cluster whole is kept, and one is picked with the same fixed seed.
+    - If none leaves every cluster whole, only the pairs that split the
+      fewest strong pairs (within and across) are kept, and one is picked
+      with the seed; the groups stay 8 and 8 in each split.
+    - The flags and checks are those of the per-split draw.
+The per-split draw stays available (``mode="per_split"``), as the 11 Dec
+rule was written.
+
+The pick is ``sha256(f"{seed}:{split}") mod (number of kept choices)`` per
+split, and ``sha256(f"{seed}:joint") mod (number of kept pairs)`` for the
+joint draw: it
 needs no random-number generator, so it gives the same groups on any Python
 or NumPy version.
 
@@ -214,6 +236,67 @@ def draw_split(pairs: Sequence[Tuple[int, int]], seed: int, split: str) -> Dict:
             "strong_pairs_split": least, "choices_kept": len(kept), "choices_total": len(allc)}
 
 
+def _components32(pairs) -> List[List[Tuple[str, int]]]:
+    """Clusters over the 32 networks from every strong pair (within and
+    across the splits)."""
+    nodes = [(s, n) for s in SPLITS for n in range(1, N_NETWORKS + 1)]
+    idx = {v: i for i, v in enumerate(nodes)}
+    parent = list(range(len(nodes)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b, _ in pairs:
+        parent[find(idx[a])] = find(idx[b])
+    comp: Dict[int, List[Tuple[str, int]]] = {}
+    for v in nodes:
+        comp.setdefault(find(idx[v]), []).append(v)
+    return sorted(comp.values(), key=lambda c: (SPLITS.index(c[0][0]), c[0][1]))
+
+
+def draw_joint(pairs, seed: int) -> Dict:
+    """Group A of both splits at once (the joint draw of 22 Dec 2026)."""
+    r_split, g_split = SPLITS
+    choices = list(itertools.combinations(range(1, N_NETWORKS + 1), GROUP_SIZE))
+    masks = np.array([sum(1 << (n - 1) for n in c) for c in choices], dtype=np.int64)
+    bits = {n: (masks >> (n - 1)) & 1 for n in range(1, N_NETWORKS + 1)}       # per network, 0/1 per choice
+    within = {sp: [(a[1], b[1]) for a, b, _ in pairs if a[0] == sp and b[0] == sp] for sp in SPLITS}
+    cross = [(a[1], b[1]) if a[0] == r_split else (b[1], a[1])
+             for a, b, _ in pairs if a[0] != b[0]]                              # (receptor n, genetics m)
+    split_within = {sp: sum((bits[a] != bits[b]).astype(np.int64) for a, b in within[sp])
+                    if within[sp] else np.zeros(len(choices), dtype=np.int64) for sp in SPLITS}
+    # the number of strong pairs a (receptor choice i, genetics choice) splits,
+    # one receptor choice at a time (all pairs at once would need 1.3 GB)
+    def n_split_row(i):
+        row = split_within[r_split][i] + split_within[g_split]
+        for rn, gm in cross:
+            row = row + (bits[gm] != bits[rn][i]).astype(np.int64)
+        return row
+    mins = np.empty(len(choices), dtype=np.int64)
+    at_min = np.empty(len(choices), dtype=np.int64)
+    for i in range(len(choices)):
+        row = n_split_row(i)
+        mins[i] = row.min()
+        at_min[i] = int((row == mins[i]).sum())
+    least = int(mins.min())
+    counts = np.where(mins == least, at_min, 0)
+    total = int(counts.sum())
+    h = int(hashlib.sha256(f"{seed}:joint".encode()).hexdigest(), 16) % total
+    i = int(np.searchsorted(np.cumsum(counts), h, side="right"))
+    before = int(counts[:i].sum())
+    j = int(np.flatnonzero(n_split_row(i) == least)[h - before])
+    comps = [c for c in _components32(pairs) if len(c) > 1]
+    A = {r_split: sorted(choices[i]), g_split: sorted(choices[j])}
+    B = {sp: sorted(set(range(1, N_NETWORKS + 1)) - set(A[sp])) for sp in SPLITS}
+    return {"A": A, "B": B,
+            "clusters": [[f"{sp}:{n}" for sp, n in c] for c in comps],
+            "fallback": least > 0, "strong_pairs_split": least,
+            "choices_kept": total, "choices_total": len(choices) ** 2}
+
+
 def flags(train: Dict[str, List[int]], held: Dict[str, List[int]],
           pairs: Sequence[Tuple[Tuple[str, int], Tuple[str, int], float]]) -> List[Dict]:
     """Held-out networks that overlap strongly a trained network (either split)."""
@@ -228,18 +311,30 @@ def flags(train: Dict[str, List[int]], held: Dict[str, List[int]],
             for (s, n), v in sorted(hits.items())]
 
 
-def draw_groups(table_csv: str, table_md5: str, seed: int = GROUPS_SEED) -> Dict:
-    """The groups, from the table whose md5 was posted and the fixed seed."""
+DRAW_MODES = ("joint", "per_split")
+
+
+def draw_groups(table_csv: str, table_md5: str, seed: int = GROUPS_SEED, mode: str = "joint") -> Dict:
+    """The groups, from the table whose md5 was posted and the fixed seed;
+    ``mode`` "joint" (César, 22 Dec 2026; the default) or "per_split" (the
+    rule as written on 11 Dec)."""
     if seed != GROUPS_SEED:
         raise GroupsError(f"the seed was fixed at {GROUPS_SEED} before the draw, not {seed}")
+    if mode not in DRAW_MODES:
+        raise GroupsError(f"draw mode must be one of {DRAW_MODES}, not {mode!r}")
     rows = read_overlap_table(table_csv, table_md5)
     sp = strong_pairs(rows)
     per = {}
     for split in SPLITS:
         within = [(a[1], b[1]) for a, b, _ in sp if a[0] == split and b[0] == split]
         per[split] = draw_split(within, seed, split)
-    A = {s: per[s]["A"] for s in SPLITS}
-    B = {s: per[s]["B"] for s in SPLITS}
+    if mode == "joint":
+        joint = draw_joint(sp, seed)
+        A, B = joint["A"], joint["B"]
+    else:
+        joint = None
+        A = {s: per[s]["A"] for s in SPLITS}
+        B = {s: per[s]["B"] for s in SPLITS}
     runs = {"V11a": (A, B), "V11b": (B, A)}
     excluded, reasons, decisive = {}, {}, {}
     for run, (tr, ho) in runs.items():
@@ -248,13 +343,18 @@ def draw_groups(table_csv: str, table_md5: str, seed: int = GROUPS_SEED) -> Dict
         excluded[run] = {s: sorted(x["network"] for x in f if x["split"] == s) for s in SPLITS}
         decisive[run] = {s: [n for n in ho[s] if n not in excluded[run][s]] for s in SPLITS}
     groups = {
-        "rule": "approved by César, 11 Dec 2026 (see neurocausalpfn.phase1b.v11_groups)",
+        "rule": ("joint draw, César, 22 Dec 2026; rule approved 11 Dec 2026 "
+                 "(see neurocausalpfn.phase1b.v11_groups)") if mode == "joint" else
+                "approved by César, 11 Dec 2026 (see neurocausalpfn.phase1b.v11_groups)",
+        "draw": mode,
         "seed": seed, "seed_source": f"sha256({GROUPS_SEED_SOURCE!r}) mod 2**32",
         "strong_threshold": STRONG,
         "table_file": os.path.basename(table_csv), "table_md5": table_md5.strip().lower(),
         "n_strong_pairs": len(sp),
         "per_split": {s: {k: per[s][k] for k in ("clusters", "fallback", "strong_pairs_split",
                                                  "choices_kept", "choices_total")} for s in SPLITS},
+        "joint": joint and {k: joint[k] for k in ("clusters", "fallback", "strong_pairs_split",
+                                                  "choices_kept", "choices_total")},
         "groups": {"A": A, "B": B},
         "train_networks": {"V11a": A, "V11b": B},
         "held_out": {"V11a": B, "V11b": A},

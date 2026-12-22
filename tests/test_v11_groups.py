@@ -255,3 +255,111 @@ def test_coverage_head_reads_the_groups_file(tmp_path):
     with pytest.raises(GroupsError):
         make_element(p["element"], dict(p["settings"], groups_file=groups_file, atlas_dir=atlas),
                      "V11b").setup(vae(), SHAPE, 4, tuple(CHANNELS), "resnet")
+
+
+# --------------------------------------------------------------------------- #
+# The joint draw (César, 22 Dec 2026)
+# --------------------------------------------------------------------------- #
+def _write_table(path, strong):
+    """An overlap table with the given strong pairs ((split, n), (split, m))
+    and every other pair at 0; returns its md5."""
+    import csv
+    import itertools
+
+    strong = {frozenset(p) for p in strong}
+    nets = [(s, n) for s in vg.SPLITS for n in range(1, 17)]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=vg.TABLE_COLUMNS, lineterminator="\n")
+        w.writeheader()
+        for a, b in itertools.combinations(nets, 2):
+            hit = frozenset((a, b)) in strong
+            w.writerow({"split_a": a[0], "network_a": a[1], "split_b": b[0], "network_b": b[1],
+                        "max_overlap": 0.8 if hit else 0.0, "half_a": 1, "half_b": 1,
+                        "shared_voxels": 80 if hit else 0, "smaller_half_voxels": 100,
+                        "strong": int(hit)})
+    return vg.md5_file(path)
+
+
+def _n_split(groups, pairs):
+    A = groups["groups"]["A"]
+    return sum((a[1] in A[a[0]]) != (b[1] in A[b[0]]) for a, b in pairs)
+
+
+def test_joint_draw_keeps_cross_split_pairs_whole(tmp_path):
+    """The atlas's case: receptor n overlaps genetics n strongly, for every n.
+    The joint draw puts each such pair in the same group; the per-split draw
+    would split some of them."""
+    import hashlib
+    import itertools
+
+    pairs = [(("receptor", n), ("genetics", n)) for n in range(1, 17)]
+    table = str(tmp_path / "t.csv")
+    md5 = _write_table(table, pairs)
+    g = vg.draw_groups(table, md5)
+    assert g["draw"] == "joint" and not g["joint"]["fallback"]
+    assert g["groups"]["A"]["receptor"] == g["groups"]["A"]["genetics"]
+    assert _n_split(g, pairs) == 0 and g["joint"]["strong_pairs_split"] == 0
+    assert g["joint"]["choices_kept"] == 12870 and g["joint"]["choices_total"] == 12870 ** 2
+    assert len(g["joint"]["clusters"]) == 16
+    assert g["excluded"] == {"V11a": {"receptor": [], "genetics": []},
+                             "V11b": {"receptor": [], "genetics": []}}
+    for run in ("V11a", "V11b"):
+        assert g["decisive_networks"][run] == g["held_out"][run]
+    # the pick, written out independently: the kept pairs are (c, c) in
+    # lexicographic order, so the h-th kept pair is the h-th choice of 8 of 16
+    h = int(hashlib.sha256(f"{vg.GROUPS_SEED}:joint".encode()).hexdigest(), 16) % 12870
+    assert tuple(g["groups"]["A"]["receptor"]) == list(itertools.combinations(range(1, 17), 8))[h]
+    assert vg.draw_groups(table, md5) == g                                   # reproducible
+    old = vg.draw_groups(table, md5, mode="per_split")                       # the 11 Dec wording
+    assert old["draw"] == "per_split" and _n_split(old, pairs) > 0
+    with pytest.raises(GroupsError):
+        vg.draw_groups(table, md5, mode="both")
+
+
+def test_joint_draw_keeps_within_and_cross_clusters_together(tmp_path):
+    """A chain receptor 1 - receptor 2 - genetics 5: one cluster of three,
+    kept whole across the splits."""
+    pairs = [(("receptor", 1), ("receptor", 2)), (("receptor", 2), ("genetics", 5))]
+    table = str(tmp_path / "t.csv")
+    md5 = _write_table(table, pairs)
+    g = vg.draw_groups(table, md5)
+    A = g["groups"]["A"]
+    ins = [1 in A["receptor"], 2 in A["receptor"], 5 in A["genetics"]]
+    assert len(set(ins)) == 1 and not g["joint"]["fallback"]
+    assert g["joint"]["clusters"] == [["receptor:1", "receptor:2", "genetics:5"]]
+    # whole: (C(14,6) or C(14,8)) receptor choices times (C(15,7) or C(15,8)) genetics choices
+    assert g["joint"]["choices_kept"] == 3003 * 6435 + 3003 * 6435
+
+
+def test_joint_draw_falls_back_when_no_choice_keeps_clusters_whole(tmp_path):
+    """Genetics 1 overlaps all 16 receptor networks: no 8/8 choice keeps the
+    cluster whole, so the joint draw keeps the choices that split the fewest
+    strong pairs (8) and flags the held-out networks that overlap a trained one."""
+    pairs = [(("genetics", 1), ("receptor", n)) for n in range(1, 17)]
+    table = str(tmp_path / "t.csv")
+    md5 = _write_table(table, pairs)
+    g = vg.draw_groups(table, md5)
+    j = g["joint"]
+    assert j["fallback"] and j["strong_pairs_split"] == 8 and _n_split(g, pairs) == 8
+    assert j["choices_kept"] == 12870 ** 2                                    # every pair splits 8
+    for s in vg.SPLITS:
+        assert len(g["groups"]["A"][s]) == len(g["groups"]["B"][s]) == 8
+    trains = "V11a" if 1 in g["groups"]["A"]["genetics"] else "V11b"
+    assert g["excluded"][trains]["receptor"] == g["held_out"][trains]["receptor"]
+
+
+def test_committed_groups_file_is_the_joint_draw_of_the_posted_table():
+    """configs/phase1b/v11_groups.json, which V11a/V11b read by default, is
+    exactly the joint draw of the overlap table posted on 12 Dec (md5
+    f5446e0c4bfed11b37b9432d81b85513) with the fixed seed."""
+    from neurocausalpfn.experiments.registry import V11_GROUPS_FILE
+
+    path = vg.resolve_groups_file(V11_GROUPS_FILE)
+    table = os.path.join(os.path.dirname(path), "v11_overlap_table.csv")
+    assert vg.md5_file(table) == "f5446e0c4bfed11b37b9432d81b85513"
+    g = vg.load_groups(path)
+    assert g == json.loads(json.dumps(vg.draw_groups(table, "f5446e0c4bfed11b37b9432d81b85513")))
+    assert g["draw"] == "joint" and g["seed"] == vg.GROUPS_SEED
+    assert g["n_strong_pairs"] == 16 and g["joint"]["strong_pairs_split"] == 0
+    assert g["groups"]["A"]["receptor"] == g["groups"]["A"]["genetics"]
+    assert all(not v for run in g["excluded"].values() for v in run.values())
