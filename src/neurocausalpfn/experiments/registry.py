@@ -94,6 +94,12 @@ TIER_GATES: Dict[str, Gate] = {
 # (relative to the repository root; equal to v11_groups.DEFAULT_GROUPS_FILE).
 V11_GROUPS_FILE = "configs/phase1b/v11_groups.json"
 
+# E1-bin (E13a, Phase 1b's V1). Its twin O11 reuses these parameters unchanged.
+E13A_PARAMS = {"representation": "lesion", "backbone": "resnet",
+               "w_dice": 0.0, "fusion_mode": "disconnectome", "zdim": 50,
+               "use_ard": False, "disco_contour": 1.0, "select_after_warmup": True,
+               "checkpoint_rule": "inner_split"}
+
 # Reference baselines available without any VAE training (section 13, "Baseline").
 GILES_BASELINES = {
     "vae50_root_pehe": 0.349,   # the Tier-4 stop/go reference (Giles VAE-50, disconnectome)
@@ -369,14 +375,24 @@ REGISTRY: List[Experiment] = [
                 "on a 10 % inner split of its own training maps, 11 Dec 2026); "
                 "disconnectome channel only.",
         tiers=("T4",), entry="vae",
-        params={"representation": "lesion", "backbone": "resnet",
-                "w_dice": 0.0, "fusion_mode": "disconnectome", "zdim": 50,
-                "use_ard": False, "disco_contour": 1.0, "select_after_warmup": True,
-                "checkpoint_rule": "inner_split"},
+        params=dict(E13A_PARAMS),
         notes="Ported unchanged from audit-brief9 (cc83a62, 2 Nov). The dissertation's "
               "E1-bin and Phase 1b's V1 (run it with the published 32-epoch budget). "
               "Trial-informed: the 0.5 cut defines coverage. Uses no atlas and no "
               "trial label. Post hoc.",
+    ),
+    Experiment(
+        eid="O11", arm="Phase1b", title="V1 trained only on V6's training maps (the base encoder's twin)",
+        what_changes="training maps: all of the fold's maps -> only those V6 trains on (the maps "
+                     "with V6's labels in the label file); everything else is V1's (E13a)",
+        baseline="V1 (E13a); a data-matched comparator for V6 (optional run O11, Section 8.4)",
+        variant="E13a's recipe unchanged (same trainer, loss, checkpoint rule and budget), on the "
+                "fold's training maps that have every one of V6's label columns in --label-csv, "
+                "chosen exactly as V6 chooses them.",
+        tiers=("T4",), entry="vae",
+        params=dict(E13A_PARAMS, train_subset={"labels_of": "V6"}),
+        notes="Design document of 8 Dec 2026, Section 8.4 (O11); César, 22 Dec 2026. Needs the "
+              "label file V6 trained with (labels_nihss_age.csv), not a later revision of it.",
     ),
     Experiment(
         eid="V6", arm="Phase1b", title="P1: an encoder trained only to predict NIHSS",
