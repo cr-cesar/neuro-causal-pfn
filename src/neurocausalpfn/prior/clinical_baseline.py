@@ -45,6 +45,19 @@ the evaluation side before and after the restriction, and per arm on the
 training side) and every PEHE column of ``score_predictions``; the rows of one
 (deficit, fold) carry the same ``subset_md5``, the digest of the patients used.
 
+Learners (César, 19 Dec 2026, recorded as an amendment before the clinical
+baseline's next read). The three fits are scored with each of the primary
+scoring's learners: ``learner="one"`` (S-learner, primary), ``"two"``
+(T-learner) and ``"dr"``, the secondary DR-learner of
+``giles_replica._fit_predict_dr``, exactly as the encoders are scored: the
+classifier's probabilities as outcome models, cross-fitted over ``dr_folds``
+folds seeded with ``dr_seed`` inside the kept training side, the known
+propensity 0.5, and the regressor registered under the classifier's name as
+final stage. Its rows carry ``learner_analysis = "secondary"`` (the encoders'
+DR rows carry ``analysis = "secondary"``; the clinical driver keeps
+``analysis`` for its own label). It needs the randomised allocation, so a
+scenario with allocation bias is refused, as in ``evaluate_representation``.
+
 Clinical sources. ``CLINICAL_SOURCES`` maps a source name to a loader
 ``(path, filenames) -> array [n, 3]`` (nan = missing), row-aligned with the
 image list. ``table`` reads a CSV (see ``load_clinical_table``). ``soop`` is
@@ -63,6 +76,8 @@ from . import giles_replica as gr
 
 CLINICAL_COLUMNS = ("nihss", "age", "sex")
 FEATURE_SETS = ("latents", "clinical", "latents+clinical")
+# S-learner (primary), T-learner, DR-learner (secondary); César, 19 Dec 2026
+LEARNERS = ("one", "two", "dr")
 DEFAULT_REQUIRE = ("nihss",)
 # fixed estimators that take a missing feature value as missing (TabPFN-3.5)
 NAN_NATIVE = frozenset({"tabpfn"})
@@ -208,7 +223,8 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                                feature_sets: Sequence[str] = FEATURE_SETS,
                                require: Sequence[str] = DEFAULT_REQUIRE,
                                drop: Sequence[str] = (),
-                               allow_missing: Optional[bool] = None):
+                               allow_missing: Optional[bool] = None,
+                               dr_folds: int = 5, dr_seed: int = 0):
     """Per-(deficit, fold, feature set) rows of the three fits on the kept
     subset of each trial (the patients with every variable of ``require``
     recorded; NIHSS must be among them). ``drop``: clinical variables left
@@ -219,11 +235,20 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
     lookup ``(tr_idx, te_idx) -> (Z_tr, Z_te)`` exactly as for
     ``giles_replica.evaluate_representation``; ``clinical`` is [n, 3]
     row-aligned with ``labels_df``. ``classifier`` / ``learner`` are the
-    primary scoring's (default TabPFN, one-model = S-learner)."""
+    primary scoring's (default TabPFN, one-model = S-learner); ``learner="dr"``
+    is the secondary DR-learner (see the module docstring), cross-fitted over
+    ``dr_folds`` folds seeded with ``dr_seed``."""
     import pandas as pd
 
-    if learner not in ("one", "two"):
-        raise ValueError(f"learner must be 'one' or 'two', got {learner!r}")
+    if learner not in LEARNERS:
+        raise ValueError(f"learner must be one of {LEARNERS}, got {learner!r}")
+    if learner == "dr":
+        if float(scenario.get("BIAS", 0.0)) != 0.0:
+            raise ValueError("the DR-learner uses the known propensity 0.5 of a randomised trial; "
+                             f"scenario has BIAS = {scenario.get('BIAS')}")
+        if classifier not in gr.REGRESSORS:
+            raise ValueError(f"the DR-learner of {classifier!r} needs a regressor registered under "
+                             "the same name (its final stage); none is")
     clinical = np.asarray(clinical, dtype=float)
     if clinical.shape != (len(labels_df), len(CLINICAL_COLUMNS)):
         raise ValueError(f"clinical has shape {clinical.shape}, expected ({len(labels_df)}, 3)")
@@ -241,7 +266,13 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
         raise ValueError(f"classifier {classifier!r} is not known to take missing values, and a kept "
                          f"patient lacks one of {use}: require it, drop it, or pass allow_missing")
     i_age, i_sex = CLINICAL_COLUMNS.index("age"), CLINICAL_COLUMNS.index("sex")
-    fit = gr._fit_predict_one_model if learner == "one" else gr._fit_predict_two_model
+    if learner == "dr":
+        def fit(Xtr, W, Y, Xte, name):
+            return gr._fit_predict_dr(Xtr, W, Y, Xte, name, dr_folds, dr_seed)
+    else:
+        fit = gr._fit_predict_one_model if learner == "one" else gr._fit_predict_two_model
+    extra = ({"learner_analysis": "secondary", "dr_folds": int(dr_folds), "dr_seed": int(dr_seed)}
+             if learner == "dr" else {"learner_analysis": "primary"})
     deficits = list(deficits) if deficits is not None else list(range(1, 17))
     files = labels_df["filename"].astype(str).to_numpy()
     rows = []
@@ -276,7 +307,7 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                     "n_arm1_train": int((W[keep_tr] == 1).sum()),
                     "n_arm0_train": int((W[keep_tr] == 0).sum()),
                     "n_arm1_train_enrolled": int((W == 1).sum()),
-                    "n_arm0_train_enrolled": int((W == 0).sum()), **scenario}
+                    "n_arm0_train_enrolled": int((W == 0).sum()), **extra, **scenario}
             skip = None
             if keep_tr.sum() < gr.MIN_N:
                 skip = "kept training side below MIN_N"
