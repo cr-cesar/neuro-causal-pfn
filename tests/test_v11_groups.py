@@ -363,3 +363,19 @@ def test_committed_groups_file_is_the_joint_draw_of_the_posted_table():
     assert g["n_strong_pairs"] == 16 and g["joint"]["strong_pairs_split"] == 0
     assert g["groups"]["A"]["receptor"] == g["groups"]["A"]["genetics"]
     assert all(not v for run in g["excluded"].values() for v in run.values())
+
+
+
+def test_committed_groups_file_has_the_same_bytes_on_every_platform(tmp_path):
+    """Both committed files are read by md5: they carry "\n" line ends only
+    (.gitattributes: no conversion on checkout), and a fresh write of the
+    draw is byte-identical to the committed groups file."""
+    from neurocausalpfn.experiments.registry import V11_GROUPS_FILE
+
+    path = vg.resolve_groups_file(V11_GROUPS_FILE)
+    table = os.path.join(os.path.dirname(path), "v11_overlap_table.csv")
+    for f in (path, table):
+        assert b"\r" not in open(f, "rb").read()
+    fresh = str(tmp_path / "g.json")
+    vg.write_groups(vg.draw_groups(table, "f5446e0c4bfed11b37b9432d81b85513"), fresh)
+    assert vg.md5_file(fresh) == vg.md5_file(path)

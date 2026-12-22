@@ -1,0 +1,2 @@
+# The V11 overlap table and groups file are checked by md5: never convert their line endings
+configs/phase1b/* -text
