@@ -369,7 +369,8 @@ def draw_groups(table_csv: str, table_md5: str, seed: int = GROUPS_SEED, mode: s
 def write_groups(groups: Dict, out_json: str) -> str:
     check_groups(groups)
     os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
-    with open(out_json, "w") as f:
+    # "\n" line ends on every platform, so the file's md5 is the same everywhere
+    with open(out_json, "w", newline="\n") as f:
         json.dump(groups, f, indent=1, sort_keys=False)
         f.write("\n")
     return md5_file(out_json)
