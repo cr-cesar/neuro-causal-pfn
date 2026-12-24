@@ -184,13 +184,42 @@ def deficit_slice(df, deficit_idx: int):
 # --------------------------------------------------------------------------- #
 # The virtual trial (port of ground_truth_simulation)
 # --------------------------------------------------------------------------- #
+# Monte Carlo redraws (Phase 1b design, Section 8.5: "the allocation and a
+# patient subset of trial size redrawn three times per trial"). Redraw r of
+# fold k seeds its allocation at k * 10000 + r * REDRAW_SEED_STRIDE. A trial
+# takes at most one seed per patient plus two, far fewer than 10000, so the
+# streams of different folds and redraws never meet. Redraw 0 is the original
+# trial, seed for seed.
+REDRAW_SEED_STRIDE = 1_000_000
+
+
+def redraw_rows(n: int, fraction: float, k: int, deficit: int, redraw: int) -> np.ndarray:
+    """The rows of a trial's training slice (length ``n``) enrolled in a
+    redraw: all of them when ``fraction`` is 1, otherwise ``round(fraction * n)``
+    rows drawn without replacement (sorted). The draw is seeded by fold,
+    deficit and redraw only, so every representation scored on the same slice
+    enrols the same patients and paired comparisons stay paired. Without
+    replacement, so no patient appears twice (once in each arm)."""
+    if not 0.0 < float(fraction) <= 1.0:
+        raise ValueError(f"redraw subset fraction must be in (0, 1], got {fraction}")
+    if float(fraction) == 1.0:
+        return np.arange(n)
+    m = max(1, int(round(float(fraction) * n)))
+    rng = np.random.default_rng([20261224, int(k), int(deficit), int(redraw)])
+    return np.sort(rng.choice(n, size=m, replace=False))
+
+
 class GilesTrial:
     """Port of ``ground_truth_simulation``: allocation bias + treatment and
-    recovery effects, with the original deterministic seeding."""
+    recovery effects, with the original deterministic seeding. ``redraw`` > 0
+    starts a separate seed stream (see ``REDRAW_SEED_STRIDE``)."""
 
-    def __init__(self, TE: float, RE: float, BIAS: float, BIASTYPE: str, k: int):
+    def __init__(self, TE: float, RE: float, BIAS: float, BIASTYPE: str, k: int,
+                 redraw: int = 0):
+        if int(redraw) < 0:
+            raise ValueError(f"redraw must be >= 0, got {redraw}")
         self.TE, self.RE, self.BIAS, self.BIASTYPE = TE, RE, BIAS, BIASTYPE
-        self.seed = k * 10000
+        self.seed = k * 10000 + int(redraw) * REDRAW_SEED_STRIDE
 
     def _bias_by_axis(self, train, axis: str) -> list:
         train = train.sort_values(by=f"centroid_{axis}")
@@ -768,7 +797,8 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             collect_sims: Optional[list] = None,
                             folds: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
                             dr_folds: int = 5, dr_seed: int = 0,
-                            collect_preds: Optional[list] = None):
+                            collect_preds: Optional[list] = None,
+                            redraw: int = 0, redraw_subset: float = 1.0):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -806,10 +836,26 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     ``analysis = "secondary"`` and never enter the headline selection. It
     assumes the randomised allocation (propensity 0.5), so it is refused for a
     scenario with allocation bias.
+
+    ``redraw`` and ``redraw_subset`` give the Monte Carlo redraws of the
+    design: redraw r > 0 draws every trial's allocation (and, outside the
+    scored scenario, its outcomes) from its own seed stream, and
+    ``redraw_subset`` < 1 enrols only that fraction of each trial's training
+    slice (``redraw_rows``: without replacement, the same patients for every
+    representation). Which trials are scored is still decided on the full
+    slice, so a redraw scores the same set of trials as the original. The test
+    side is never subsampled. Rows then carry ``redraw`` and ``redraw_subset``;
+    with the defaults (0 and 1) nothing changes, column for column.
     """
     import pandas as pd
 
     deficits = list(deficits) if deficits is not None else list(range(1, 17))
+    if int(redraw) < 0 or not 0.0 < float(redraw_subset) <= 1.0:
+        raise ValueError(f"redraw must be >= 0 and redraw_subset in (0, 1]; "
+                         f"got {redraw}, {redraw_subset}")
+    redrawn = int(redraw) != 0 or float(redraw_subset) != 1.0
+    redraw_cols = ({"redraw": int(redraw), "redraw_subset": float(redraw_subset)}
+                   if redrawn else {})
     if "dr" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
         raise ValueError("the DR-learner uses the known propensity 0.5 of a randomised trial; "
                          f"scenario has BIAS = {scenario.get('BIAS')}")
@@ -838,8 +884,12 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
             sl_te = deficit_slice(df_te.reset_index(drop=True), d)
             if sl_tr is None or sl_te is None or len(sl_tr) < MIN_N or not len(sl_te):
                 continue
+            keep = None
+            if float(redraw_subset) != 1.0:
+                keep = redraw_rows(len(sl_tr), redraw_subset, k, d, redraw)
+                sl_tr = sl_tr.iloc[keep].reset_index(drop=True)
             trial = GilesTrial(scenario["TE"], scenario["RE"], scenario["BIAS"],
-                               scenario["BIASTYPE"], k)
+                               scenario["BIASTYPE"], k, redraw=redraw)
             W, Y = trial.simulate(sl_tr, pairs[d].centroids)
             true_ITE = sl_te["y_true"].to_numpy()
             # row-align the latents with the slices via the membership masks
@@ -847,10 +897,13 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
             mask_tr = ((df_tr[f"{name}_W0"] == 1) | (df_tr[f"{name}_W1"] == 1)).to_numpy()
             mask_te = ((df_te[f"{name}_W0"] == 1) | (df_te[f"{name}_W1"] == 1)).to_numpy()
             Xtr, Xte = Z_tr_all[mask_tr], Z_te_all[mask_te]
+            if keep is not None:
+                Xtr = Xtr[keep]
             if collect_sims is not None:
                 for fn, yt, w, y in zip(sl_tr["filename"], sl_tr["y_true"], W, Y):
                     collect_sims.append({"filename": fn, "deficit": name, "fold": k,
-                                         "y_true": yt, "W": int(w), "Y": int(y), **scenario})
+                                         "y_true": yt, "W": int(w), "Y": int(y), **scenario,
+                                         **redraw_cols})
             strata_te = strata_all[te_idx][mask_te] if strata_all is not None else None
             for cname in classifiers:
                 in_context = cname in ESTIMATORS
@@ -868,7 +921,7 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                     row = {"deficit": name, "fold": k, "classifier": cname,
                            "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
                            "analysis": "secondary" if learner in SECONDARY_LEARNERS else "primary",
-                           **scenario, **score_predictions(p1, p0, true_ITE),
+                           **scenario, **redraw_cols, **score_predictions(p1, p0, true_ITE),
                            **effect_decomposition(p1, p0, true_ITE)}
                     if strata_te is not None:
                         row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))

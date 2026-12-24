@@ -247,3 +247,87 @@ def test_collect_preds_reproduces_every_row_and_scores_a_subset():
         s = gr.score_predictions(cell.p1.to_numpy(), cell.p0.to_numpy(), cell.y_true.to_numpy())
         assert s["pehe_paper"] == pytest.approx(r.pehe_paper, abs=1e-12)
         assert np.allclose(cell.tau_hat, cell.p1 - cell.p0)
+
+
+# --------------------------------------------------------------------------- #
+# Monte Carlo redraws (Phase 1b design, Section 8.5)
+# --------------------------------------------------------------------------- #
+def test_redraw_zero_is_the_original_trial_and_redraws_differ():
+    df = gr.deficit_slice(_labels(200), 1)
+    pair = _fake_pair()
+    for bias in (0.0, 0.5):
+        W0, Y0 = gr.GilesTrial(1.0, 0.0, bias, "observed", k=2).simulate(df, pair.centroids)
+        Wr0, Yr0 = gr.GilesTrial(1.0, 0.0, bias, "observed", k=2, redraw=0).simulate(df, pair.centroids)
+        assert (W0 == Wr0).all() and (Y0 == Yr0).all()
+        W1, _ = gr.GilesTrial(1.0, 0.0, bias, "observed", k=2, redraw=1).simulate(df, pair.centroids)
+        W1b, _ = gr.GilesTrial(1.0, 0.0, bias, "observed", k=2, redraw=1).simulate(df, pair.centroids)
+        W2, _ = gr.GilesTrial(1.0, 0.0, bias, "observed", k=2, redraw=2).simulate(df, pair.centroids)
+        assert (W1 == W1b).all()                      # a redraw is reproducible
+        assert not (W1 == W0).all() and not (W1 == W2).all()
+    with pytest.raises(ValueError):
+        gr.GilesTrial(1.0, 0.0, 0.0, "observed", k=0, redraw=-1)
+
+
+def test_redraw_seed_streams_never_meet():
+    """A trial uses at most n + 2 seeds; folds and redraws start far apart."""
+    df = gr.deficit_slice(_labels(300), 1)
+    pair = _fake_pair()
+    t = gr.GilesTrial(0.75, 0.25, 0.75, "observed", k=9, redraw=3)
+    start = t.seed
+    t.simulate(df, pair.centroids)
+    assert start == 9 * 10000 + 3 * gr.REDRAW_SEED_STRIDE
+    assert t.seed - start <= len(df) + 2 < 10000
+
+
+def test_redraw_rows_are_without_replacement_and_representation_free():
+    rows = gr.redraw_rows(100, 0.5, k=1, deficit=3, redraw=1)
+    assert len(rows) == 50 and len(set(rows)) == 50 and (np.diff(rows) > 0).all()
+    assert (rows == gr.redraw_rows(100, 0.5, k=1, deficit=3, redraw=1)).all()
+    assert not (rows == gr.redraw_rows(100, 0.5, k=1, deficit=3, redraw=2)).all()
+    assert not (rows == gr.redraw_rows(100, 0.5, k=1, deficit=4, redraw=1)).all()
+    assert (gr.redraw_rows(37, 1.0, k=0, deficit=1, redraw=2) == np.arange(37)).all()
+    for bad in (0.0, -0.1, 1.5):
+        with pytest.raises(ValueError):
+            gr.redraw_rows(10, bad, k=0, deficit=1, redraw=1)
+
+
+def test_evaluate_representation_defaults_unchanged_by_the_redraw_arguments():
+    df = _labels(120)
+    pair = _fake_pair()
+    Z = np.random.default_rng(1).normal(size=(120, 4))
+    kw = dict(n_folds=4, deficits=[1], classifiers=["logistic_regression"], learners=("one",))
+    ref = gr.evaluate_representation(Z, df, {1: pair}, gr.HEADLINE_SCENARIOS["ideal"], **kw)
+    same = gr.evaluate_representation(Z, df, {1: pair}, gr.HEADLINE_SCENARIOS["ideal"],
+                                      redraw=0, redraw_subset=1.0, **kw)
+    pd.testing.assert_frame_equal(ref, same)
+    assert "redraw" not in ref.columns
+
+
+def test_evaluate_representation_redraw_and_subset():
+    """A redraw scores the same trials with a new allocation; the subset enrols
+    round(f * n) training patients, the same ones for every representation;
+    the test side is untouched."""
+    df = _labels(160)
+    pair = _fake_pair()
+    rng = np.random.default_rng(2)
+    Za, Zb = rng.normal(size=(160, 4)), rng.normal(size=(160, 6))
+    kw = dict(n_folds=4, deficits=[1], classifiers=["logistic_regression"], learners=("one",))
+    sc = gr.HEADLINE_SCENARIOS["ideal"]
+    ref = gr.evaluate_representation(Za, df, {1: pair}, sc, **kw)
+    r1 = gr.evaluate_representation(Za, df, {1: pair}, sc, redraw=1, **kw)
+    assert list(r1["fold"]) == list(ref["fold"])
+    assert (r1["n_train"] == ref["n_train"]).all() and (r1["n_test"] == ref["n_test"]).all()
+    assert (r1["redraw"] == 1).all() and (r1["redraw_subset"] == 1.0).all()
+    assert not np.allclose(r1["pehe"], ref["pehe"])
+    sims_a, sims_b = [], []
+    sa = gr.evaluate_representation(Za, df, {1: pair}, sc, redraw=2, redraw_subset=0.6,
+                                    collect_sims=sims_a, **kw)
+    gr.evaluate_representation(Zb, df, {1: pair}, sc, redraw=2, redraw_subset=0.6,
+                               collect_sims=sims_b, **kw)
+    assert (sa["n_train"] == (0.6 * ref["n_train"]).round().astype(int)).all()
+    assert (sa["n_test"] == ref["n_test"]).all()
+    A, B = pd.DataFrame(sims_a), pd.DataFrame(sims_b)
+    pd.testing.assert_frame_equal(A, B)              # same patients and allocation for both
+    assert not A.duplicated(["filename", "fold"]).any()
+    with pytest.raises(ValueError):
+        gr.evaluate_representation(Za, df, {1: pair}, sc, redraw_subset=0.0, **kw)
