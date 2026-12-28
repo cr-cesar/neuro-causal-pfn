@@ -114,6 +114,32 @@ if [ "$DISTINCT" = 1 ]; then
 else
     curriculum_expect=UNSET
 fi
+# RUN_CURRICULUM=loguniform (Paper B, 28 Dec): every batch's trial size drawn
+# log-uniformly over context_min to context_max for the whole run, the working
+# decision of 21 Dec (toy-prior control 3), with the context still drawn with
+# replacement as in the final model (DISTINCT=1 changes both). Default context:
+# the final model's schedule (linear growth over the first half, then 3,000)
+RUN_CURRICULUM="${RUN_CURRICULUM:-context}"
+case "$RUN_CURRICULUM" in context|loguniform) ;; *) echo "RUN_CURRICULUM must be context or loguniform" >&2; exit 1 ;; esac
+if [ "$RUN_CURRICULUM" = loguniform ] && [ "$DISTINCT" = 0 ]; then
+    export CURRICULUM=loguniform; tag="${tag}_lu"; curriculum_expect=loguniform
+fi
+# RUN_NULL / RUN_WEAK / RUN_WEAK_TE (Paper B, 28 Dec): shares of the virtual
+# trials (the coverage half of the prior) with no effect (TE = 0) and with a
+# weak effect (TE uniform on RUN_WEAK_TE, default 0.1:0.9); the rest keep the
+# final model's TE of 0.9 to 1. Default 0 and 0: the final model's prior
+RUN_NULL="${RUN_NULL:-0}"; RUN_WEAK="${RUN_WEAK:-0}"; RUN_WEAK_TE="${RUN_WEAK_TE:-0.1:0.9}"
+for v in RUN_NULL RUN_WEAK; do
+    [[ "${!v}" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]] || { echo "$v must be a share in [0, 1]" >&2; exit 1; }
+done
+[[ "$RUN_WEAK_TE" =~ ^[0-9.]+:[0-9.]+$ ]] || { echo "RUN_WEAK_TE must be lo:hi, e.g. 0.1:0.9" >&2; exit 1; }
+nullweak_expect=""
+if awk -v a="$RUN_NULL" -v b="$RUN_WEAK" 'BEGIN { exit !(a + b > 0) }'; then
+    awk -v a="$RUN_NULL" -v b="$RUN_WEAK" 'BEGIN { exit !(a + b <= 1) }' || { echo "RUN_NULL + RUN_WEAK must be at most 1" >&2; exit 1; }
+    tag="${tag}_nw${RUN_NULL}-${RUN_WEAK}"
+    [ "$RUN_WEAK_TE" = 0.1:0.9 ] || tag="${tag}_wte${RUN_WEAK_TE/:/-}"
+    nullweak_expect="prior.hyper_giles.p_null=$RUN_NULL prior.hyper_giles.p_weak=$RUN_WEAK prior.hyper_giles.p_te_weak=$RUN_WEAK_TE"
+fi
 if [ "$HEAD_RANGE" = wide ]; then
     [ "$OBJECTIVE" = old ] || { echo "HEAD_RANGE=wide needs OBJECTIVE=old (OBJECTIVE=new already uses it)" >&2; exit 1; }
     tag="${tag}hw"
@@ -176,6 +202,7 @@ if [ "$PRIOR_REPAIR" = 1 ]; then
     gate_require=""
 fi
 [ -z "$EXCLUDE_NETWORKS" ] || GILES_HYPER="$GILES_HYPER exclude_networks=$EXCLUDE_NETWORKS"
+[ -z "$nullweak_expect" ] || GILES_HYPER="$GILES_HYPER p_null=$RUN_NULL p_weak=$RUN_WEAK p_te_weak=$RUN_WEAK_TE"
 export LR_SCHEDULE=constant CONTEXT_POOL=susceptible CONTEXT_MAX="$RUN_CONTEXT_MAX" OMP_NUM_THREADS=4
 for c in "${caches[@]}"; do [ -s "$c" ] || { echo "no cache $c" >&2; exit 1; }; done
 [ -d data/atlases ] || { echo "no atlas at data/atlases" >&2; exit 1; }
@@ -194,7 +221,8 @@ head_bins=$([ "$OBJECTIVE" = new ] || [ "$HEAD_RANGE" = wide ] && echo "-0.05:1.
 echo "launch tag=$tag objective=$OBJECTIVE cate_w=$CATE_W head=$head_bins generic_w=$GENERIC_W" \
      "s_source=$S_SOURCE family_w=$fw_theory:$fw_trial iters=$RUN_ITERS seed=$SEED" \
      "d_model=${RUN_D_MODEL:-256} n_layers=${RUN_N_LAYERS:-6} n_bins=${RUN_N_BINS:-256}" \
-     "batch=${RUN_BATCH:-4} context_max=$RUN_CONTEXT_MAX attn=$RUN_ATTN"
+     "batch=${RUN_BATCH:-4} context_max=$RUN_CONTEXT_MAX attn=$RUN_ATTN curriculum=$RUN_CURRICULUM" \
+     "null=$RUN_NULL weak=$RUN_WEAK weak_te=$RUN_WEAK_TE"
 awk -v t="$fw_theory" -v v="$fw_trial" -v g="$GENERIC_W" 'BEGIN { s = t + v;
     printf "effective composition: theory %.3f, virtual-trial %.3f, generic %.3f\n", t / s * (1 - g), v / s * (1 - g), g }'
 # PRIOR_CHECK_ONLY (2 Nov): the same cfg, the prior checks of the external
@@ -214,5 +242,5 @@ python scripts/prior_gate.py --batches 5 --contexts 512 ${gate_require:+--requir
              prior.hyper.s_source=${S_SOURCE}_1 prior.hyper.s_b_source=${S_SOURCE}_2 \
              prior.hyper_giles.random_partitions=1 pfn.context_max=$RUN_CONTEXT_MAX pfn.context_min=256 \
              pfn.iters=$RUN_ITERS pfn.arch=$RUN_ARCH pfn.n_query=64 pfn.curriculum=$curriculum_expect $objective_expect $std_expect \
-             pfn.n_bins=${RUN_N_BINS:-256} pfn.batch_size=${RUN_BATCH:-4} pfn.attn=$attn_expect
+             pfn.n_bins=${RUN_N_BINS:-256} pfn.batch_size=${RUN_BATCH:-4} pfn.attn=$attn_expect $nullweak_expect
 bash scripts/train_pfn_myriad.qsub.sh

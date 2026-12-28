@@ -62,6 +62,37 @@ class HyperPrior:
     # itself instead of a Bernoulli draw (the factorial's "all-or-none effect,
     # continuous outcome" cell)
     continuous_outcome: float = 0.0
+    # no-effect and weak-effect trials (Paper B, 28 Dec 2026). The final
+    # prior draws TE from p_te = 0.9 to 1, so every virtual trial it simulates
+    # has an effect of 0.855 to 1 and a trial with no effect lies outside it.
+    # A share p_null of the processes gets TE = 0 (no effect: both arms
+    # recover with RE only), a share p_weak gets TE uniform on p_te_weak, and
+    # the rest keeps p_te. Both shares default to 0: no extra random draw is
+    # made, so every earlier configuration draws the same processes.
+    p_null: float = 0.0
+    p_weak: float = 0.0
+    p_te_weak: Tuple[float, float] = (0.1, 0.9)
+
+    def __post_init__(self):
+        pn, pw = float(self.p_null or 0.0), float(self.p_weak or 0.0)
+        if not (0.0 <= pn <= 1.0 and 0.0 <= pw <= 1.0 and pn + pw <= 1.0 + 1e-12):
+            raise ValueError(f"p_null ({pn}) and p_weak ({pw}) must be shares in [0, 1] with a sum of at most 1")
+        lo, hi = (float(x) for x in self.p_te_weak)
+        if not 0.0 <= lo <= hi <= 1.0:
+            raise ValueError(f"p_te_weak must be a range inside [0, 1], got {self.p_te_weak}")
+
+    def effect_kind_draw(self, rng: np.random.Generator) -> Tuple[str, Optional[float]]:
+        """("base", None), ("null", 0.0) or ("weak", TE) for one process. Draws
+        nothing when both shares are 0."""
+        pn, pw = float(self.p_null or 0.0), float(self.p_weak or 0.0)
+        if pn <= 0.0 and pw <= 0.0:
+            return "base", None
+        u = rng.uniform()
+        if u < pn:
+            return "null", 0.0
+        if u < pn + pw:
+            return "weak", float(rng.uniform(*self.p_te_weak))
+        return "base", None
 
     def contains_giles(self, TE: float, RE: float, BIAS: float, BIASTYPE: str) -> bool:
         """True when a paper scenario is a possible draw of this hyper-prior."""
@@ -106,6 +137,12 @@ class NeuroPriorDGP:
             optimal_for_A = [int(rng.integers(0, 2)) for _ in self.networks]
         self.optimal_for_A: Dict[int, int] = {n: int(o) for n, o in zip(self.networks, optimal_for_A)}
         self.p_te = float(rng.uniform(*h.p_te)) if p_te is None else float(p_te)
+        # no-effect / weak-effect share (off by default: no draw is made)
+        self.effect_kind = "base"
+        if p_te is None and hasattr(h, "effect_kind_draw"):
+            self.effect_kind, te = h.effect_kind_draw(rng)
+            if te is not None:
+                self.p_te = te
         self.p_re = float(rng.uniform(*h.p_re)) if p_re is None else float(p_re)
         if p_re is None and float(getattr(h, "te_re_coupled", 0.0) or 0.0) > 0 \
                 and rng.uniform() < float(h.te_re_coupled):
@@ -206,11 +243,14 @@ class NeuroPriorDGP:
         return _ramp(rank, n, self.bias)
 
     def describe(self) -> Dict:
-        return {"networks": list(self.networks), "optimal_for_A": dict(self.optimal_for_A),
-                "p_te": self.p_te, "p_re": self.p_re, "bias": self.bias, "bias_type": self.bias_type,
-                "threshold": self.threshold, "label_noise": self.label_noise,
-                "outcome": "continuous" if getattr(self, "continuous", False) else "binary",
-                "partitions": "random" if getattr(self, "virtual_overlaps", None) is not None else "atlas"}
+        d = {"networks": list(self.networks), "optimal_for_A": dict(self.optimal_for_A),
+             "p_te": self.p_te, "p_re": self.p_re, "bias": self.bias, "bias_type": self.bias_type,
+             "threshold": self.threshold, "label_noise": self.label_noise,
+             "outcome": "continuous" if getattr(self, "continuous", False) else "binary",
+             "partitions": "random" if getattr(self, "virtual_overlaps", None) is not None else "atlas"}
+        if getattr(self, "effect_kind", "base") != "base":
+            d["effect_kind"] = self.effect_kind          # only with the no/weak-effect share on
+        return d
 
 
 def make_prior_dataset(dgp: NeuroPriorDGP,

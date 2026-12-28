@@ -12,6 +12,8 @@ off, as job J ran (cross-card rule of 29 Nov).
   python scripts/toy_prior/train_toy.py --out OUT --d 50 --curriculum loguniform --seed 0
   python scripts/toy_prior/train_toy.py --out OUT --d 5  --curriculum context    --seed 0
   ... --iters 1000 --timing      (a timing run: no checkpoint is kept for scoring)
+  ... --precision amp            (28 Dec, Paper B: the final model's mixed precision, the precision
+                                  of the retraining on E13a; default fp32, as job J and the controls)
 
 --d 50 --curriculum context is job J itself (seeds 0 to 2 ran on 2 Dec).
 """
@@ -30,7 +32,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from neurocausalpfn.train.train_pfn import reduced_config, run_pfn  # noqa: E402
 
 
-def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str, attn: str = "masked") -> dict:
+def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str, attn: str = "masked",
+               precision: str = "fp32") -> dict:
     cfg = reduced_config()
     cfg["seed"], cfg["out_dir"] = int(seed), out
     cfg["prior"] = {"kind": "toy_exact", "d": int(d), "augment": False}
@@ -40,14 +43,15 @@ def toy_config(d: int, curriculum: str, seed: int, iters: int, out: str, attn: s
                       curriculum=curriculum, both_arms=True, cate_weight=0.5, head_lo=-0.05, head_hi=1.05)
     if attn != "masked":
         cfg["pfn"]["attn"] = attn           # sdpa: the same attention with memory linear in the context
-    cfg["amp"] = False                      # float32, as job J
+    cfg["amp"] = precision == "amp"         # default float32, as job J; amp: the final model's recipe
     cfg["save_at"] = sorted({int(iters * f) for f in (0.125, 0.25, 0.5, 0.75)})
     return cfg
 
 
-def card_info() -> dict:
+def card_info(precision: str = "fp32") -> dict:
     info = {"torch": torch.__version__, "cuda": torch.version.cuda, "cuda_available": torch.cuda.is_available(),
-            "precision": "float32", "tf32": False}
+            "precision": "float32" if precision == "fp32" else "mixed (amp)",
+            "tf32": bool(torch.backends.cuda.matmul.allow_tf32)}
     if torch.cuda.is_available():
         info["card"] = torch.cuda.get_device_name(0)
         try:
@@ -68,10 +72,14 @@ def main(argv=None):
     ap.add_argument("--iters", type=int, default=250000)
     ap.add_argument("--timing", action="store_true")
     ap.add_argument("--attn", default=os.environ.get("TOY_ATTN", "masked"), choices=["masked", "sdpa"])
+    ap.add_argument("--precision", default="fp32", choices=["fp32", "amp"])
     a = ap.parse_args(argv)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    cfg = toy_config(a.d, a.curriculum, a.seed, a.iters, a.out, a.attn)
+    if a.precision == "fp32":
+        # float32 with TF32 off, as job J (cross-card rule of 29 Nov); amp keeps
+        # torch's defaults, as the final model's trainer does
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    cfg = toy_config(a.d, a.curriculum, a.seed, a.iters, a.out, a.attn, a.precision)
     if a.timing:
         cfg["save_at"] = []
     os.makedirs(a.out, exist_ok=True)
@@ -79,7 +87,7 @@ def main(argv=None):
     model, history = run_pfn(cfg)
     secs = time.time() - t0
     n_params = sum(t.numel() for t in model.parameters())
-    info = dict(card_info(), attn=a.attn, peak_memory_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else None, d=a.d, curriculum=a.curriculum, seed=a.seed, iters=a.iters, timing=bool(a.timing),
+    info = dict(card_info(a.precision), attn=a.attn, peak_memory_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else None, d=a.d, curriculum=a.curriculum, seed=a.seed, iters=a.iters, timing=bool(a.timing),
                 seconds=round(secs, 1), gpu_hours=round(secs / 3600, 3), n_params=n_params,
                 seconds_per_1000_updates=round(1000 * secs / max(1, a.iters), 1),
                 last_loss=history[-1]["loss"], mean_loss_last_1000=sum(h["loss"] for h in history[-1000:]) / len(history[-1000:]))
