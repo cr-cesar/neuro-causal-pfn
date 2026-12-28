@@ -131,13 +131,24 @@ def load_atlas_pairs(atlas_dir: str, modality: str = "receptor") -> Dict[int, Ro
 def label_images(files: Sequence[str], pairs: Dict[int, RoiPair],
                  roi_thresh: float = ROI_THRESH,
                  disco_thresh: float = DISCO_THRESH,
-                 progress: bool = True):
+                 progress: bool = True,
+                 graded_map: bool = False,
+                 coverage: bool = False):
     """Susceptibility labels and spatial features for a list of nifti files.
 
     Returns a pandas DataFrame with one row per file: filename, vol,
     centroid_x/y/z (of the binarised image) and, per deficit,
     ``{name}_W0`` / ``{name}_W1`` hits — the exact columns the Giles trial
     simulator consumes.
+
+    Paper A's construct-shift check (28 Dec 2026), both off by default (then
+    every column is exactly as before): ``graded_map`` reads a half's coverage
+    from the map itself, without binarising it (the sum of the map's values in
+    the half against the same voxel count, round(roi_thresh * half volume));
+    vol and centroids stay those of the binarised map. ``coverage`` adds
+    ``{name}_cov_W0`` / ``{name}_cov_W1``, each half's covered fraction (covered
+    voxels, or the map's sum with ``graded_map``, over the half's volume), which
+    the graded coverage rules of ``trial_rules`` read.
     """
     import nibabel as nib
     import pandas as pd
@@ -163,7 +174,10 @@ def label_images(files: Sequence[str], pairs: Dict[int, RoiPair],
             name = DEFICIT_NAMES[idx - 1]
             for mask, vol, treatment in zip(pair.masks, pair.vols, pair.treatments):
                 thresh = int(np.round(vol * roi_thresh))
-                row[f"{name}_W{treatment}"] = 1 if int((binary * mask).sum()) > thresh else 0
+                covered = float((img * mask).sum()) if graded_map else int((binary * mask).sum())
+                row[f"{name}_W{treatment}"] = 1 if covered > thresh else 0
+                if coverage:
+                    row[f"{name}_cov_W{treatment}"] = float(covered) / vol if vol else 0.0
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -337,7 +351,9 @@ def score_predictions(p1: np.ndarray, p0: np.ndarray, true_ITE: np.ndarray) -> D
     out["pehe_paper"] = pehe(p1 - p0, 2.0 * true_ITE - 1.0)
     xor = true_ITE != 0.5
     if xor.sum() > 0:
-        t, p = true_ITE[xor].astype(int), (pred_ITE[xor] > 0.5).astype(int)
+        # (true_ITE > 0.5) is true_ITE.astype(int) for the Giles labels 0 and 1, and the
+        # sign of a graded effect (trial_rules: y_true = (tau + 1) / 2) otherwise
+        t, p = (true_ITE[xor] > 0.5).astype(int), (pred_ITE[xor] > 0.5).astype(int)
         tp = int(((t == 1) & (p == 1)).sum()); tn = int(((t == 0) & (p == 0)).sum())
         fp = int(((t == 0) & (p == 1)).sum()); fn = int(((t == 1) & (p == 0)).sum())
         sens = tp / (tp + fn) if (tp + fn) else np.nan
@@ -893,7 +909,9 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             redraw: int = 0, redraw_subset: float = 1.0,
                             dr_classifiers: Optional[Sequence[str]] = None,
                             x_classifiers: Optional[Sequence[str]] = None,
-                            oracle: Sequence[str] = ()):
+                            oracle: Sequence[str] = (),
+                            rule: Optional[str] = None, rule_split: str = "",
+                            rule_half_cut: float = ROI_THRESH):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -955,6 +973,16 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
       of the training images and predicts the evaluation images (the
       representation term M-e, ``_fit_predict_oracle``): rows with learner
       ``"oracle"`` and analysis ``"bound"``, never in a headline.
+
+    Paper A's other trial rules (28 Dec 2026), off by default (then nothing
+    changes, column for column): ``rule`` names a rule of ``trial_rules``
+    (``RULES``). Each network's trial keeps its enrolment, but the enrolled
+    lesions' true effect comes from the rule and the training slice's W and Y
+    from the rule's common random numbers, indexed by the image's row in
+    ``labels_df`` (``trial_rules.RuleTrials``; ``rule_split`` names the split
+    in their seed, ``redraw`` selects the stream). ``rule_half_cut`` is the
+    cut of the graded coverage rules. Randomised allocation only: TE 1, RE 0,
+    BIAS 0. Rows then carry ``rule`` (and ``rule_half_cut``).
     """
     import pandas as pd
 
@@ -986,6 +1014,15 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     missing = sorted(r for r in oracle if r not in REGRESSORS)
     if missing:
         raise ValueError(f"the representation term needs a registered regressor for {missing}")
+    rule_trials, rule_cols = None, {}
+    if rule is not None:
+        from . import trial_rules as tr_rules
+        if (float(scenario.get("TE", 1.0)), float(scenario.get("RE", 0.0)),
+                float(scenario.get("BIAS", 0.0))) != (1.0, 0.0, 0.0):
+            raise ValueError(f"trial rule {rule!r} draws its own outcomes with randomised allocation; "
+                             f"it needs TE 1, RE 0, BIAS 0, got {scenario}")
+        rule_trials = tr_rules.RuleTrials(rule, labels_df, rule_split, rule_half_cut, redraw)
+        rule_cols = tr_rules.record(rule, rule_half_cut)
     results = []
     n = len(labels_df)
     if folds is None:
@@ -1015,14 +1052,22 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
             if float(redraw_subset) != 1.0:
                 keep = redraw_rows(len(sl_tr), redraw_subset, k, d, redraw)
                 sl_tr = sl_tr.iloc[keep].reset_index(drop=True)
-            trial = GilesTrial(scenario["TE"], scenario["RE"], scenario["BIAS"],
-                               scenario["BIASTYPE"], k, redraw=redraw)
-            W, Y = trial.simulate(sl_tr, pairs[d].centroids)
-            true_ITE = sl_te["y_true"].to_numpy()
             # row-align the latents with the slices via the membership masks
             name = DEFICIT_NAMES[d - 1]
             mask_tr = ((df_tr[f"{name}_W0"] == 1) | (df_tr[f"{name}_W1"] == 1)).to_numpy()
             mask_te = ((df_te[f"{name}_W0"] == 1) | (df_te[f"{name}_W1"] == 1)).to_numpy()
+            if rule_trials is None:
+                trial = GilesTrial(scenario["TE"], scenario["RE"], scenario["BIAS"],
+                                   scenario["BIASTYPE"], k, redraw=redraw)
+                W, Y = trial.simulate(sl_tr, pairs[d].centroids)
+            else:
+                rows_tr = np.asarray(tr_idx)[mask_tr]
+                rows_te = np.asarray(te_idx)[mask_te]
+                if keep is not None:
+                    rows_tr = rows_tr[keep]
+                y_tr, W, Y, y_te = rule_trials.slices(name, rows_tr, rows_te)
+                sl_tr["y_true"], sl_te["y_true"] = y_tr, y_te
+            true_ITE = sl_te["y_true"].to_numpy()
             Xtr, Xte = Z_tr_all[mask_tr], Z_te_all[mask_te]
             if keep is not None:
                 Xtr = Xtr[keep]
@@ -1030,14 +1075,14 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                 for fn, yt, w, y in zip(sl_tr["filename"], sl_tr["y_true"], W, Y):
                     collect_sims.append({"filename": fn, "deficit": name, "fold": k,
                                          "y_true": yt, "W": int(w), "Y": int(y), **scenario,
-                                         **redraw_cols})
+                                         **redraw_cols, **rule_cols})
             strata_te = strata_all[te_idx][mask_te] if strata_all is not None else None
 
             def _record(cname, learner, p1, p0, analysis):
                 row = {"deficit": name, "fold": k, "classifier": cname,
                        "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
                        "analysis": analysis,
-                       **scenario, **redraw_cols, **score_predictions(p1, p0, true_ITE),
+                       **scenario, **redraw_cols, **rule_cols, **score_predictions(p1, p0, true_ITE),
                        **effect_decomposition(p1, p0, true_ITE)}
                 if strata_te is not None:
                     row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
