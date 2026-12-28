@@ -17,7 +17,8 @@ from typing import Dict, Mapping, Optional
 LAUNCH_VARS = ("CACHE", "CACHE_ANCHOR_WEIGHT", "OUT", "ITERS", "SEED", "ARCH", "VARIANT", "FAMILY",
                "FAMILY_WEIGHTS", "CONTEXT_POOL", "PRIOR_HYPER", "GILES_HYPER", "LR_SCHEDULE", "BATCH",
                "CONTEXT_MIN", "CONTEXT_MAX", "AUGMENT", "CONTEXT_REPLACE", "STANDARDIZE", "D_MODEL",
-               "N_LAYERS", "BOTH_ARMS", "CATE_WEIGHT", "HEAD_LO", "HEAD_HI", "N_QUERY")
+               "N_LAYERS", "BOTH_ARMS", "CATE_WEIGHT", "HEAD_LO", "HEAD_HI", "N_QUERY", "CURRICULUM",
+               "N_BINS", "ATTN")
 # scoring-time switches of pfn/estimator.py: not part of the checkpoint, so
 # the scoring logs record them (estimator.scoring_settings)
 SCORING_VARS = ("PFN_CONTEXT_CAP", "PFN_CONTEXT_SELECT", "PFN_CONTEXT_K", "PFN_CONTEXT_ARM_CAP",
@@ -42,11 +43,15 @@ def cfg_from_env(env: Optional[Mapping[str, str]] = None) -> Dict:
     if get("CONTEXT_MIN"): cfg["pfn"]["context_min"] = int(get("CONTEXT_MIN"))
     if get("CONTEXT_MAX"): cfg["pfn"]["context_max"] = int(get("CONTEXT_MAX"))
     if get("N_QUERY"): cfg["pfn"]["n_query"] = int(get("N_QUERY"))
+    if get("CURRICULUM"): cfg["pfn"]["curriculum"] = get("CURRICULUM")    # context | none | loguniform
     if get("AUGMENT"): cfg["prior"]["augment"] = bool(int(get("AUGMENT")))
     if get("CONTEXT_REPLACE"): cfg["prior"]["context_replace"] = bool(int(get("CONTEXT_REPLACE")))
     if get("STANDARDIZE"): cfg["prior"]["standardize"] = get("STANDARDIZE")
     if get("D_MODEL"): cfg["pfn"]["d_model"] = int(get("D_MODEL"))
     if get("N_LAYERS"): cfg["pfn"]["n_layers"] = int(get("N_LAYERS"))
+    # 2 Nov: outcome bins and the attention implementation (masked | sdpa)
+    if get("N_BINS"): cfg["pfn"]["n_bins"] = int(get("N_BINS"))
+    if get("ATTN"): cfg["pfn"]["attn"] = get("ATTN")
     # 28 Oct: both-arm targets, the effect term and the outcome-bin range
     if get("BOTH_ARMS"): cfg["pfn"]["both_arms"] = bool(int(get("BOTH_ARMS")))
     if get("CATE_WEIGHT"): cfg["pfn"]["cate_weight"] = float(get("CATE_WEIGHT"))
@@ -63,11 +68,14 @@ def cfg_from_env(env: Optional[Mapping[str, str]] = None) -> Dict:
 
 
 def _git(*args) -> Optional[str]:
+    """Output of a git command in this file's checkout; None when git fails
+    (an empty output, e.g. the status of a clean tree, is "", not None)."""
     try:
-        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=10,
-                              cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip() or None
+        r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=10,
+                           cwd=os.path.dirname(os.path.abspath(__file__)))
     except (OSError, subprocess.SubprocessError):
         return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def provenance(env: Optional[Mapping[str, str]] = None) -> Dict:
@@ -78,7 +86,7 @@ def provenance(env: Optional[Mapping[str, str]] = None) -> Dict:
 
     env = os.environ if env is None else env
     status = _git("status", "--porcelain", "--untracked-files=no")
-    return {"git_commit": _git("rev-parse", "HEAD"),
+    return {"git_commit": _git("rev-parse", "HEAD") or None,
             "git_dirty": None if status is None else bool(status),
             "launch_env": {k: env[k] for k in LAUNCH_VARS if env.get(k)},
             "host": platform.node(), "job_id": env.get("JOB_ID"),

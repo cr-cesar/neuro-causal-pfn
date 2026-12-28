@@ -56,9 +56,11 @@ def build_model(cfg: Dict, d_x: int):
             n_row_layers=p.get("n_row_layers", 3), n_icl_layers=p["n_layers"], n_heads=p["n_heads"],
             n_cls=p.get("n_cls", 4), n_inds=p.get("n_inds", 128), n_bins=p["n_bins"], sigma=p["sigma"],
             **rng_kw)
+    # attn (2 Nov): "sdpa" computes the same context-only softmax attention
+    # with memory linear in the context; checkpoints without it are "masked"
     return NeuroCausalPFN(
         d_x=d_x, d_model=p["d_model"], n_layers=p["n_layers"], n_heads=p["n_heads"],
-        n_bins=p["n_bins"], sigma=p["sigma"], **rng_kw)
+        n_bins=p["n_bins"], sigma=p["sigma"], attn_impl=p.get("attn", "masked"), **rng_kw)
 
 
 def pfn_loss(model, batch: Dict, p: Dict):
@@ -144,14 +146,29 @@ def reduced_config() -> Dict:
     }
 
 
+CURRICULA = ("context", "none", "loguniform")
+
+
 def _context_length(cfg: Dict, it: int) -> int:
     """Context length at iteration ``it``. ``cfg["pfn"]["curriculum"]``:
     ``"context"`` (default) grows the context linearly from context_min to
     context_max over the first half of training; ``"none"`` keeps it at
-    context_max from the start (the E12 ablation without curriculum)."""
+    context_max from the start (the E12 ablation without curriculum);
+    ``"loguniform"`` (28 Oct) draws every batch's length log-uniformly between
+    context_min and context_max for the whole run, so short and long contexts
+    are seen throughout (under "context", lengths below 1,500 of a 256-3,000
+    run appear only in its first quarter, while the trial's slices are a few
+    hundred patients). The draw depends only on the seed and the iteration."""
     p = cfg["pfn"]
-    if p.get("curriculum", "context") == "none":
+    kind = p.get("curriculum", "context")
+    if kind not in CURRICULA:
+        raise ValueError(f"unknown curriculum {kind!r}; choose from {CURRICULA}")
+    if kind == "none":
         return int(p["context_max"])
+    if kind == "loguniform":
+        lo, hi = np.log(int(p["context_min"])), np.log(int(p["context_max"]))
+        u = np.random.default_rng([int(cfg.get("seed", 0)), int(it), 28]).uniform()
+        return int(round(np.exp(lo + u * (hi - lo))))
     frac = min(1.0, (it + 1) / max(1, int(0.5 * p["iters"])))
     return int(p["context_min"] + frac * (p["context_max"] - p["context_min"]))
 
@@ -296,6 +313,15 @@ def _build_prior(cfg: Dict, seed_offset: int = 0):
     it is built once and reused."""
     p = cfg["pfn"]
     pr = cfg.get("prior", {"kind": "synthetic"})
+    if pr.get("kind") == "toy_exact":
+        # the toy prior with a computable Bayes-optimal estimate (prior/toy_exact.py):
+        # simulated covariates only, no atlas, no cache, no augmentation
+        from ..prior.toy_exact import ToyExactPrior
+
+        prior = ToyExactPrior(d=int(pr.get("d", 50)), n_query=int(p["n_query"]),
+                              ctx_min=int(p["context_min"]), ctx_max=int(p["context_max"]),
+                              seed=int(cfg["seed"]) + seed_offset)
+        return prior, prior.d_x, True
     if pr.get("kind") in ("intersynth", "neuro_prior"):
         from ..prior.atlas import FunctionalAtlas
         from ..prior.cohort import NeuroPriorCohort, NeuroPriorInterSynth, build_synthetic_lesion_pool
@@ -415,6 +441,11 @@ def run_pfn(cfg: Dict):
         optim_step(loss, opt, scaler, params=model.parameters(), grad_clip=p["grad_clip"])
 
         history.append({"iter": it, "loss": float(loss.detach()), "n_ctx": n_ctx, "lr": lr_now})
+        if (it + 1) in (cfg.get("save_at") or ()) and (it + 1) < p["iters"]:
+            # intermediate checkpoints (toy-prior controls, 18 Dec): the error against updates
+            os.makedirs(cfg["out_dir"], exist_ok=True)
+            torch.save({"state_dict": model.state_dict(), "cfg": cfg, "iter": it + 1},
+                       os.path.join(cfg["out_dir"], f"pfn_it{it + 1}.pt"))
         if (it + 1) % cfg["log_every"] == 0 or it == 0:
             log.info("iter %d/%d  n_ctx=%d  loss=%.4f", it + 1, p["iters"], n_ctx, float(loss.detach()))
 
