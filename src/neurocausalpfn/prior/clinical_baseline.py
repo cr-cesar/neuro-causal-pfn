@@ -224,7 +224,8 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                                require: Sequence[str] = DEFAULT_REQUIRE,
                                drop: Sequence[str] = (),
                                allow_missing: Optional[bool] = None,
-                               dr_folds: int = 5, dr_seed: int = 0):
+                               dr_folds: int = 5, dr_seed: int = 0,
+                               collect_preds: Optional[list] = None):
     """Per-(deficit, fold, feature set) rows of the three fits on the kept
     subset of each trial (the patients with every variable of ``require``
     recorded; NIHSS must be among them). ``drop``: clinical variables left
@@ -237,7 +238,14 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
     row-aligned with ``labels_df``. ``classifier`` / ``learner`` are the
     primary scoring's (default TabPFN, one-model = S-learner); ``learner="dr"``
     is the secondary DR-learner (see the module docstring), cross-fitted over
-    ``dr_folds`` folds seeded with ``dr_seed``."""
+    ``dr_folds`` folds seeded with ``dr_seed``.
+
+    ``collect_preds`` (28 Dec 2026, the external clinical read): a list that,
+    when given, receives one dict per kept evaluation patient of every scored
+    fit (filename, deficit, fold, features, learner, y_true, p1, p0), so a
+    subset's per-fold value can be read from the same fits, as
+    ``evaluate_representation``'s ``collect_preds`` does for the encoders. It
+    changes nothing else: the rows returned are the same with or without it."""
     import pandas as pd
 
     if learner not in LEARNERS:
@@ -329,6 +337,12 @@ def evaluate_clinical_baseline(Z, clinical: np.ndarray, labels_df, pairs, scenar
                 rows.append({**base, "features": which, "skipped": "", "subset_md5": digest,
                              "d_in": int(Xtr.shape[1]),
                              **gr.score_predictions(np.asarray(p1, float), np.asarray(p0, float), tk)})
+                if collect_preds is not None:
+                    p1a, p0a = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
+                    for fn, yt, a1, a0 in zip(files[idx_te[keep_te]], tk, p1a, p0a):
+                        collect_preds.append({"filename": str(fn), "deficit": name, "fold": k,
+                                              "features": which, "learner": learner,
+                                              "y_true": float(yt), "p1": float(a1), "p0": float(a0)})
     return pd.DataFrame(rows)
 
 
