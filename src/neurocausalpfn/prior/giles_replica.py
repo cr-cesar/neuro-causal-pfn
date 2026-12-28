@@ -548,12 +548,45 @@ MIN_N = 15   # prescription_processor.min_n: slices smaller than this are skippe
 # under the same name for the final stage (``pfn.panel`` registers TabPFN's);
 # classifiers without one get no DR rows.
 REGRESSORS: Dict[str, Callable] = {}
-SECONDARY_LEARNERS = ("dr",)
+# Secondary learners never enter the headline selection: the DR-learner and,
+# since 28 Dec 2026 (Paper B), the X-learner below.
+SECONDARY_LEARNERS = ("dr", "x")
 DR_PROPENSITY = 0.5
 
 
 def register_regressor(name: str, factory: Callable) -> None:
     REGRESSORS[name] = factory
+
+
+# Regressor twins of the two built-in classifiers (Paper B, 28 Dec 2026), for
+# the X-learner's second stage, the DR-learner's final stage and the
+# representation term. Registered only on request (``register_builtin_regressors``),
+# so a run that asks for none of those is unchanged.
+#   logistic_regression -> Ridge(alpha=1): the Gaussian twin of sklearn's default
+#       logistic regression (L2 penalty, C = 1; with squared loss the same penalty
+#       is alpha = 1 / C = 1);
+#   extra_trees -> ExtraTreesRegressor() with sklearn's defaults, like the
+#       classifier (no seed: it draws from numpy's global state, which every
+#       virtual trial reseeds, exactly as the built-in classifier does).
+BUILTIN_REGRESSORS = ("logistic_regression", "extra_trees")
+
+
+def _builtin_regressor(name: str):
+    from sklearn.ensemble import ExtraTreesRegressor
+    from sklearn.linear_model import Ridge
+    if name == "logistic_regression":
+        return Ridge(alpha=1.0)
+    if name == "extra_trees":
+        return ExtraTreesRegressor()
+    raise ValueError(f"{name!r} has no built-in regressor twin; choose from {BUILTIN_REGRESSORS}")
+
+
+def register_builtin_regressors(names: Sequence[str] = BUILTIN_REGRESSORS) -> None:
+    """Register the regressor twin of each named built-in classifier."""
+    for name in names:
+        if name not in BUILTIN_REGRESSORS:
+            raise ValueError(f"{name!r} has no built-in regressor twin; choose from {BUILTIN_REGRESSORS}")
+        register_regressor(name, lambda name=name: _builtin_regressor(name))
 
 
 def _regressor(name: str):
@@ -617,6 +650,65 @@ def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
     tau_hat = _fit_predict_regressor(Xtr, phi, Xte, name, 0.0)
     out = (tau_hat, np.zeros(len(Xte)))
     return out + (phi,) if return_phi else out
+
+
+# --------------------------------------------------------------------------- #
+# X-learner (secondary estimator, Paper B, 28 Dec 2026)
+# --------------------------------------------------------------------------- #
+# The X-learner of Kunzel, Sekhon, Bickel and Yu (2019, PNAS 116:4156), scored as
+# an extra learner, "x", next to the S-, T- and DR-learners of the same model
+# family. Secondary like the DR-learner: never selected for a headline.
+#
+# Steps, inside one trial's training slice:
+#   1. outcome models, one per arm, with the family's CLASSIFIER (the T-learner's):
+#      mu1 fitted on the treated, mu0 on the controls (probability of Y = 1);
+#   2. imputed effects, each from the OTHER arm's model, so no patient's imputed
+#      effect uses a model fitted on that patient:
+#        treated  D1 = Y - mu0(x),     controls  D0 = mu1(x) - Y;
+#   3. effect models, one per arm, with the family's REGRESSOR (its twin):
+#      tau1 fitted on (x, D1) of the treated, tau0 on (x, D0) of the controls;
+#   4. tau_hat(x) = g tau0(x) + (1 - g) tau1(x) with g = the propensity, KNOWN = 0.5
+#      in the randomised trial (Kunzel's recommended weight), i.e. the average.
+# An arm without patients leaves the effect unidentified: tau_hat = 0 (the
+# T-learner gives a constant in that case too). Cost per (trial, fold): 2
+# classifier fits + 2 regressor fits. Scored like the DR-learner: p1 = tau_hat,
+# p0 = 0.
+def _fit_predict_x(Xtr, W, Y, Xte, name, e: float = DR_PROPENSITY):
+    """X-learner effect on ``Xte``: returns (tau_hat, zeros) so that p1 - p0 = tau_hat."""
+    W, Y = np.asarray(W).astype(int), np.asarray(Y).astype(int)
+    t, c = W == 1, W == 0
+    if not t.any() or not c.any():
+        return np.zeros(len(Xte)), np.zeros(len(Xte))
+    fallback = float(Y.mean())
+    mu1_on_c = _fit_predict_arm(Xtr[t], Y[t], Xtr[c], name, fallback)
+    mu0_on_t = _fit_predict_arm(Xtr[c], Y[c], Xtr[t], name, fallback)
+    d1 = Y[t] - mu0_on_t
+    d0 = mu1_on_c - Y[c]
+    tau1 = _fit_predict_regressor(Xtr[t], d1, Xte, name, 0.0)
+    tau0 = _fit_predict_regressor(Xtr[c], d0, Xte, name, 0.0)
+    return e * tau0 + (1.0 - e) * tau1, np.zeros(len(Xte))
+
+
+# --------------------------------------------------------------------------- #
+# The representation term (Paper B, 28 Dec 2026): Phase 1's rung e, M-e
+# --------------------------------------------------------------------------- #
+# Per virtual trial, a regressor (TabPFN's, in Paper B) is fitted to the TRUE
+# effect tau = 2 y_true - 1 of the trial's training-side images on their
+# latents (no outcomes, no allocation) and predicts the evaluation images. It
+# estimates E[tau | Z] with its own fitting error, so its squared error is an
+# UPPER BOUND on what the representation loses: E[(tau - E[tau|Z])^2] <= MSE(M-e).
+# Rows: classifier = the regressor's name, learner "oracle", analysis "bound";
+# never selected for a headline. Same training images as the learners (the
+# enrolled subset under a redraw), same evaluation images.
+ORACLE_LEARNER = "oracle"
+NON_HEADLINE_LEARNERS = SECONDARY_LEARNERS + (ORACLE_LEARNER,)
+
+
+def _fit_predict_oracle(Xtr, y_true_tr, Xte, name):
+    """M-e on ``Xte``: the regressor ``name`` fitted to the true effects of the
+    training images; returns (tau_hat, zeros)."""
+    tau_tr = 2.0 * np.asarray(y_true_tr, dtype=float) - 1.0
+    return _fit_predict_regressor(Xtr, tau_tr, Xte, name, 0.0), np.zeros(len(Xte))
 
 
 # --------------------------------------------------------------------------- #
@@ -798,7 +890,10 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             folds: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
                             dr_folds: int = 5, dr_seed: int = 0,
                             collect_preds: Optional[list] = None,
-                            redraw: int = 0, redraw_subset: float = 1.0):
+                            redraw: int = 0, redraw_subset: float = 1.0,
+                            dr_classifiers: Optional[Sequence[str]] = None,
+                            x_classifiers: Optional[Sequence[str]] = None,
+                            oracle: Sequence[str] = ()):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -846,6 +941,20 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     slice, so a redraw scores the same set of trials as the original. The test
     side is never subsampled. Rows then carry ``redraw`` and ``redraw_subset``;
     with the defaults (0 and 1) nothing changes, column for column.
+
+    Paper B (28 Dec 2026), all off by default (then nothing changes, column for
+    column):
+
+    - ``learners`` may include ``"x"``: the secondary X-learner (``_fit_predict_x``)
+      for every classifier of ``x_classifiers`` (default: every classifier that is
+      not an in-context estimator), each needing a registered regressor twin.
+    - ``dr_classifiers``: the classifiers that get the DR-learner. None keeps the
+      rule above (every classifier with a registered regressor); a list makes it
+      explicit, so registering twins for the X-learner never adds DR rows.
+    - ``oracle``: regressor names; per trial each is fitted to the true effects
+      of the training images and predicts the evaluation images (the
+      representation term M-e, ``_fit_predict_oracle``): rows with learner
+      ``"oracle"`` and analysis ``"bound"``, never in a headline.
     """
     import pandas as pd
 
@@ -859,6 +968,24 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     if "dr" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
         raise ValueError("the DR-learner uses the known propensity 0.5 of a randomised trial; "
                          f"scenario has BIAS = {scenario.get('BIAS')}")
+    if "x" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
+        raise ValueError("the X-learner weighs its two effect models by the known propensity 0.5 of a "
+                         f"randomised trial; scenario has BIAS = {scenario.get('BIAS')}")
+    x_run = set()
+    if "x" in learners:
+        x_run = {c for c in (classifiers if x_classifiers is None else x_classifiers)
+                 if c not in ESTIMATORS}
+        missing = sorted(c for c in x_run if c not in REGRESSORS)
+        if missing:
+            raise ValueError(f"the X-learner needs a regressor twin for {missing}")
+    if dr_classifiers is not None:
+        missing = sorted(c for c in dr_classifiers if c not in REGRESSORS)
+        if missing:
+            raise ValueError(f"the DR-learner needs a regressor twin for {missing}")
+    oracle = list(oracle)
+    missing = sorted(r for r in oracle if r not in REGRESSORS)
+    if missing:
+        raise ValueError(f"the representation term needs a registered regressor for {missing}")
     results = []
     n = len(labels_df)
     if folds is None:
@@ -905,35 +1032,48 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                                          "y_true": yt, "W": int(w), "Y": int(y), **scenario,
                                          **redraw_cols})
             strata_te = strata_all[te_idx][mask_te] if strata_all is not None else None
+
+            def _record(cname, learner, p1, p0, analysis):
+                row = {"deficit": name, "fold": k, "classifier": cname,
+                       "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
+                       "analysis": analysis,
+                       **scenario, **redraw_cols, **score_predictions(p1, p0, true_ITE),
+                       **effect_decomposition(p1, p0, true_ITE)}
+                if strata_te is not None:
+                    row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
+                results.append(row)
+                if collect_preds is not None:
+                    p1a, p0a = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
+                    for fn, yt, a1, a0 in zip(sl_te["filename"], true_ITE, p1a, p0a):
+                        collect_preds.append({"filename": fn, "deficit": name, "fold": k,
+                                              "classifier": cname, "learner": learner,
+                                              "analysis": row["analysis"],
+                                              "y_true": float(yt), "p1": float(a1),
+                                              "p0": float(a0), "tau_hat": float(a1 - a0)})
+
             for cname in classifiers:
                 in_context = cname in ESTIMATORS
                 for learner in (("in_context",) if in_context else learners):
-                    if learner == "dr" and cname not in REGRESSORS:
+                    if learner == "dr" and (cname not in REGRESSORS if dr_classifiers is None
+                                            else cname not in dr_classifiers):
                         continue                    # no final-stage regressor of this family
+                    if learner == "x" and cname not in x_run:
+                        continue
                     if in_context:
                         p1, p0 = ESTIMATORS[cname](Xtr, W, Y, Xte)
                         p1, p0 = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
                     elif learner == "dr":
                         p1, p0 = _fit_predict_dr(Xtr, W, Y, Xte, cname, dr_folds, dr_seed)
+                    elif learner == "x":
+                        p1, p0 = _fit_predict_x(Xtr, W, Y, Xte, cname)
                     else:
                         fit = _fit_predict_one_model if learner == "one" else _fit_predict_two_model
                         p1, p0 = fit(Xtr, W, Y, Xte, cname)
-                    row = {"deficit": name, "fold": k, "classifier": cname,
-                           "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
-                           "analysis": "secondary" if learner in SECONDARY_LEARNERS else "primary",
-                           **scenario, **redraw_cols, **score_predictions(p1, p0, true_ITE),
-                           **effect_decomposition(p1, p0, true_ITE)}
-                    if strata_te is not None:
-                        row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
-                    results.append(row)
-                    if collect_preds is not None:
-                        p1a, p0a = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
-                        for fn, yt, a1, a0 in zip(sl_te["filename"], true_ITE, p1a, p0a):
-                            collect_preds.append({"filename": fn, "deficit": name, "fold": k,
-                                                  "classifier": cname, "learner": learner,
-                                                  "analysis": row["analysis"],
-                                                  "y_true": float(yt), "p1": float(a1),
-                                                  "p0": float(a0), "tau_hat": float(a1 - a0)})
+                    _record(cname, learner, p1, p0,
+                            "secondary" if learner in SECONDARY_LEARNERS else "primary")
+            for rname in oracle:
+                p1, p0 = _fit_predict_oracle(Xtr, sl_tr["y_true"].to_numpy(), Xte, rname)
+                _record(rname, ORACLE_LEARNER, p1, p0, "bound")
     return pd.DataFrame(results)
 
 
@@ -950,9 +1090,10 @@ def _deficit_ci(best) -> Dict[str, float]:
 
 def primary_rows(results):
     """The rows that may be selected for a headline: every learner except the
-    secondary ones (results written before the DR-learner have none)."""
+    secondary ones and the representation term (results written before the
+    DR-learner have none)."""
     if len(results) and "learner" in results.columns:
-        return results[~results["learner"].isin(SECONDARY_LEARNERS)]
+        return results[~results["learner"].isin(NON_HEADLINE_LEARNERS)]
     return results
 
 

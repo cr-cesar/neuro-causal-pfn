@@ -167,8 +167,28 @@ def make_tabpfn_regressor(device: Optional[str] = None, n_estimators="auto", see
                                                      "device": dev, "n_estimators": kw["n_estimators"]})
 
 
-# classifier name -> regressor factory of the same family (DR-learner)
+def make_tabicl_regressor(device: Optional[str] = None, n_estimators: int = 8, seed: int = 0) -> LoggedRegressor:
+    """TabICLv2's regressor (``tabicl.TabICLRegressor``, tabicl >= 2) with the
+    classifier's settings (device, 8 estimators, seed): the regressor twin of
+    the panel's ``tabicl`` for the X-learner, the DR-learner and the
+    representation term (Paper B, 28 Dec 2026). Its checkpoint is a separate
+    file from the classifier's; ``register_regressors(..., warm_up=True)``
+    fetches it before a scoring job starts."""
+    from tabicl import TabICLRegressor
+
+    dev = _device(device)
+    reg = TabICLRegressor(device=dev, n_estimators=n_estimators, random_state=seed)
+    return LoggedRegressor("tabicl_regressor", reg, {"version": _version("tabicl"),
+                                                     "model": str(getattr(reg, "checkpoint_version", "?")),
+                                                     "device": dev, "n_estimators": n_estimators})
+
+
+# classifier name -> regressor factory of the same family. REGRESSOR_PANEL is
+# what ``register_panel(..., regressors=True)`` (the scorer's ``--dr``)
+# registers: TabPFN only, as since 11 Dec. REGRESSOR_TWINS holds every twin, for
+# runs that ask for them by name (``register_regressors``; Paper B, 28 Dec 2026).
 REGRESSOR_PANEL = {"tabpfn": make_tabpfn_regressor}
+REGRESSOR_TWINS = {"tabpfn": make_tabpfn_regressor, "tabicl": make_tabicl_regressor}
 
 
 def make_tabpfn_ft(device: Optional[str] = None, n_estimators=None, seed: int = 0) -> LoggedClassifier:
@@ -224,6 +244,47 @@ def warm_up_fit(clf: LoggedClassifier, d: int = 4, n: int = 40, seed: int = 0) -
     return time.time() - t
 
 
+def warm_up_regressor(reg: LoggedRegressor, d: int = 4, n: int = 40, seed: int = 0) -> float:
+    """``warm_up_fit`` for a regressor twin: loads (or downloads) its weights now."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * rng.normal(size=n)).astype(np.float32)
+    t = time.time()
+    p = reg.fit(X, y).predict(X[:8])
+    if p.shape != (8,) or not np.all(np.isfinite(p)):
+        raise RuntimeError(f"{reg.name}: warm-up prediction has shape {p.shape}")
+    REPORTED.pop(reg.name, None)
+    reg.n_fits, reg.fit_seconds = 0, 0.0
+    return time.time() - t
+
+
+def register_regressors(names: Iterable[str], device: Optional[str] = None, seed: int = 0,
+                        warm_up: bool = False) -> None:
+    """Register the regressor twin (``REGRESSOR_TWINS``) of each named panel
+    member under the member's name, one instance each, refitted on every use.
+    Without ``warm_up`` it is built on first use (as ``--dr`` has done since
+    11 Dec); with it, built and fitted once on toy data now, so a missing
+    package or weight file fails before a scoring job starts."""
+    from neurocausalpfn.prior import giles_replica as gr
+
+    for name in names:
+        if name not in REGRESSOR_TWINS:
+            raise ValueError(f"no regressor twin for panel member {name!r}; choose from "
+                             f"{sorted(REGRESSOR_TWINS)}")
+        cache: Dict[str, object] = {}
+
+        def _reg(name=name, cache=cache):
+            if "m" not in cache:
+                cache["m"] = REGRESSOR_TWINS[name](device=device, seed=seed)
+            return cache["m"]
+
+        if warm_up:
+            dt = warm_up_regressor(_reg())
+            print(f"{name} regressor: warm-up fit ok ({dt:.1f} s, {_reg().info['model']}, "
+                  f"{_reg().info['device']})", flush=True)
+        gr.register_regressor(name, _reg)
+
+
 def register_panel(names: Iterable[str], device: Optional[str] = None, warm_up: bool = False,
                    seed: int = 0, regressors: bool = False) -> Dict[str, LoggedClassifier]:
     """Register the named panel members as replica classifiers (one instance
@@ -234,17 +295,9 @@ def register_panel(names: Iterable[str], device: Optional[str] = None, warm_up: 
     first use, with the same device and seed."""
     from neurocausalpfn.prior import giles_replica as gr
 
+    names = list(names)
     if regressors:
-        for name in names:
-            if name in REGRESSOR_PANEL:
-                cache: Dict[str, object] = {}
-
-                def _reg(name=name, cache=cache):
-                    if "m" not in cache:
-                        cache["m"] = REGRESSOR_PANEL[name](device=device, seed=seed)
-                    return cache["m"]
-
-                gr.register_regressor(name, _reg)
+        register_regressors([n for n in names if n in REGRESSOR_PANEL], device=device, seed=seed)
 
     made = {}
     for name in names:
