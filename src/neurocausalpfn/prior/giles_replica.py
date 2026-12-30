@@ -75,8 +75,10 @@ HEADLINE_SCENARIOS = {
     "location_bias": {"TE": 1.0, "RE": 0.0, "BIAS": 1.0, "BIASTYPE": "observed"},
 }
 # the location-bias sweep (F30): BIAS = 1 is deterministic allocation with
-# positivity violated, the worst case; the intermediate cells give the curve
-for _b in (0.25, 0.5, 0.75, 0.95):
+# positivity violated, the worst case; the intermediate cells give the curve.
+# 0.4 added for Paper B on 31 Dec 2026 (the last strength below 0.5 at which
+# every enrolled patient still has both arms possible: 0.1 <= P <= 0.9)
+for _b in (0.25, 0.4, 0.5, 0.75, 0.95):
     HEADLINE_SCENARIOS[f"location_bias_{int(round(_b * 100)):03d}"] = {
         "TE": 1.0, "RE": 0.0, "BIAS": float(_b), "BIASTYPE": "observed"}
 del _b
@@ -285,6 +287,58 @@ class GilesTrial:
             if np.random.choice([0, 1], 1, p=[1 - p1, p1]):
                 alloc.append(inds[i])
         return alloc
+
+    def propensity(self, train, roi_centroids, evaluation=None) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """The TRUE propensity P(W = 1) of every row of ``train`` (in its order after ``reset_index``) under
+        this trial's allocation, read from the same rules as ``simulate`` without drawing anything (Paper B,
+        31 Dec 2026). Observed bias: the rows are ranked by their centroid on the axis of the pair's widest
+        span, as ``_bias_by_axis`` ranks them; BIAS <= 0.5 gives the linear probabilities 0.5 - BIAS .. 0.5 +
+        BIAS of being allocated, BIAS > 0.5 its fixed block (1), graded parts and remainder (0); W = 1 is the
+        allocated group when that group is treatment "1", else the other one. Unobserved bias: BIAS for
+        y_true = 1, 1 - BIAS for 0, 0.5 for both.
+
+        ``evaluation`` (optional, with the same centroid columns, or y_true for unobserved bias): the
+        propensity a row there would have, i.e. that of the training rank it would take (the first training
+        row at or above its centroid). Returns (train propensities, evaluation propensities or None)."""
+        train = train.reset_index(drop=True)
+        n = len(train)
+        if self.BIASTYPE == "unobserved":
+            def _p(df):
+                y = df["y_true"].to_numpy(dtype=float)
+                if self.BIAS == 0:
+                    return np.full(len(df), 0.5)
+                return np.where(y == 1, self.BIAS, np.where(y == 0, 1 - self.BIAS, 0.5))
+            return _p(train), (None if evaluation is None else _p(evaluation.reset_index(drop=True)))
+        cx, cy, cz = roi_centroids
+        span = [abs(cx[0] - cx[1]), abs(cy[0] - cy[1]), abs(cz[0] - cz[1])]
+        axis = "xyz"[int(np.argmax(span))]
+        centres = {"x": cx, "y": cy, "z": cz}[axis]
+        a = int(np.argmax(centres))
+        srt = train.sort_values(by=f"centroid_{axis}")      # the call _bias_by_axis makes
+        inds = np.asarray(srt.index)
+        q = np.zeros(n)                                     # P(row is allocated), in train order
+        if self.BIAS == 0:
+            q[:] = 0.5
+        elif self.BIAS <= 0.5:
+            q[inds] = np.linspace(0.5 - self.BIAS, 0.5 + self.BIAS, n)
+        else:
+            median = int(np.round(n / 2))
+            lowhalf, uphalf = srt.iloc[:median], srt.iloc[median:]
+            fix = 2 * self.BIAS - 1
+            cut = int(np.round(len(uphalf) * (1 - fix)))
+            q[np.asarray(uphalf.iloc[cut:].index)] = 1.0
+            up_iter = uphalf.iloc[:cut]
+            q[np.asarray(up_iter.index)] = np.linspace(0.5, 1, len(up_iter))
+            low_iter = lowhalf.iloc[-1:] if fix == 1 else lowhalf.iloc[-int(np.round(len(lowhalf) * (1 - fix))):]
+            q[np.asarray(lowhalf.index)] = 0.0
+            q[np.asarray(low_iter.index)] = np.linspace(0, 0.5, len(low_iter))
+        e_tr = q if a == 1 else 1.0 - q
+        if evaluation is None:
+            return e_tr, None
+        c_sorted = srt[f"centroid_{axis}"].to_numpy(dtype=float)
+        c_eval = evaluation[f"centroid_{axis}"].to_numpy(dtype=float)
+        pos = np.clip(np.searchsorted(c_sorted, c_eval, side="left"), 0, n - 1)
+        return e_tr, e_tr[inds[pos]]
 
     def simulate(self, train, roi_centroids) -> Tuple[np.ndarray, np.ndarray]:
         """W, Y for the train slice, mutating a copy (port of simulate_trial)."""
@@ -638,17 +692,19 @@ def _fit_predict_arm(X, y, Xte, name, fallback: float) -> np.ndarray:
     return np.asarray(m.predict_proba(Xte)[:, 1], dtype=float)
 
 
-def dr_pseudo_outcome(W, Y, mu0, mu1, e: float = DR_PROPENSITY) -> np.ndarray:
-    """phi = mu1 - mu0 + (W - e) / (e (1 - e)) * (Y - mu_W), propensity e known."""
+def dr_pseudo_outcome(W, Y, mu0, mu1, e=DR_PROPENSITY) -> np.ndarray:
+    """phi = mu1 - mu0 + (W - e) / (e (1 - e)) * (Y - mu_W); e the propensity, known (0.5) or one value per
+    patient (an array)."""
     W, Y = np.asarray(W, dtype=float), np.asarray(Y, dtype=float)
     mu_w = np.where(W == 1, mu1, mu0)
     return mu1 - mu0 + (W - e) / (e * (1.0 - e)) * (Y - mu_w)
 
 
 def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
-                    return_phi: bool = False):
+                    return_phi: bool = False, e=DR_PROPENSITY):
     """DR-learner effect on ``Xte``: returns (tau_hat, zeros) so that p1 - p0 =
-    tau_hat (and the out-of-fold phi when ``return_phi``)."""
+    tau_hat (and the out-of-fold phi when ``return_phi``). ``e``: the
+    propensity, 0.5 or one value per training row (Paper B, 31 Dec 2026)."""
     from sklearn.model_selection import KFold
 
     W, Y = np.asarray(W).astype(int), np.asarray(Y, dtype=float)
@@ -662,7 +718,8 @@ def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
         fallback = float(Yf.mean())
         mu1 = _fit_predict_arm(Xf[Wf == 1], Yf[Wf == 1].astype(int), Xtr[held], name, fallback)
         mu0 = _fit_predict_arm(Xf[Wf == 0], Yf[Wf == 0].astype(int), Xtr[held], name, fallback)
-        phi[held] = dr_pseudo_outcome(W[held], Y[held], mu0, mu1)
+        phi[held] = dr_pseudo_outcome(W[held], Y[held], mu0, mu1,
+                                      e if np.ndim(e) == 0 else np.asarray(e, dtype=float)[held])
     tau_hat = _fit_predict_regressor(Xtr, phi, Xte, name, 0.0)
     out = (tau_hat, np.zeros(len(Xte)))
     return out + (phi,) if return_phi else out
@@ -689,8 +746,9 @@ def _fit_predict_dr(Xtr, W, Y, Xte, name, k_folds: int = 5, seed: int = 0,
 # T-learner gives a constant in that case too). Cost per (trial, fold): 2
 # classifier fits + 2 regressor fits. Scored like the DR-learner: p1 = tau_hat,
 # p0 = 0.
-def _fit_predict_x(Xtr, W, Y, Xte, name, e: float = DR_PROPENSITY):
-    """X-learner effect on ``Xte``: returns (tau_hat, zeros) so that p1 - p0 = tau_hat."""
+def _fit_predict_x(Xtr, W, Y, Xte, name, e=DR_PROPENSITY):
+    """X-learner effect on ``Xte``: returns (tau_hat, zeros) so that p1 - p0 = tau_hat. ``e``: g(x), the
+    propensity at the evaluation rows, 0.5 or one value per row of ``Xte`` (Paper B, 31 Dec 2026)."""
     W, Y = np.asarray(W).astype(int), np.asarray(Y).astype(int)
     t, c = W == 1, W == 0
     if not t.any() or not c.any():
@@ -716,6 +774,62 @@ def _fit_predict_x(Xtr, W, Y, Xte, name, e: float = DR_PROPENSITY):
 # Rows: classifier = the regressor's name, learner "oracle", analysis "bound";
 # never selected for a headline. Same training images as the learners (the
 # enrolled subset under a redraw), same evaluation images.
+# --------------------------------------------------------------------------- #
+# Propensity for trials whose allocation depends on lesion location (Paper B, 31 Dec 2026)
+# --------------------------------------------------------------------------- #
+# Under location bias the DR- and X-learners need the propensity e(x) = P(W = 1 | x) instead of 0.5. Two
+# versions, chosen by ``evaluate_representation(propensity=...)``:
+#   "estimated": from the latents, per trial: a logistic regression (sklearn's defaults: L2, C = 1, lbfgs,
+#       max_iter 1000, as the built-in classifier) of W on the training rows' latents, cross-fitted over
+#       PROPENSITY_FOLDS stratified folds (seed PROPENSITY_SEED): each training row's e comes from a model that
+#       never saw it (the DR pseudo-outcome); the evaluation rows' e (the X-learner's g(x)) from one fit on
+#       every training row;
+#   "simulator": the simulator's own, true propensity (``GilesTrial.propensity``), the reference. (Named
+#       "simulator", not "true", so that a results file never reads it back as a boolean.)
+# Both are clipped to [PROPENSITY_CLIP_LOW, PROPENSITY_CLIP_HIGH] = [0.05, 0.95] before they enter a
+# learner (fixed here before any run: the true propensity is exactly 0 or 1 for part of every trial at
+# BIAS > 0.5, and 1 / (e (1 - e)) is then capped at 1 / 0.0475, about 21). Each trial also reports how well
+# the latents predict the allocation: ``alloc_auc``, the AUC of the cross-fitted (unclipped) estimate against
+# W, and ``alloc_auc_true``, the same AUC for the true propensity (what the location itself allows); nan when
+# one arm is empty or the propensity is constant. Aggregates only.
+PROPENSITY_VERSIONS = ("fixed", "estimated", "simulator")
+PROPENSITY_FOLDS = 5
+PROPENSITY_SEED = 0
+PROPENSITY_CLIP_LOW, PROPENSITY_CLIP_HIGH = 0.05, 0.95
+
+
+def _auc(score, W) -> float:
+    W = np.asarray(W).astype(int)
+    score = np.asarray(score, dtype=float)
+    if W.min() == W.max() or np.allclose(score, score[0]):
+        return float("nan")
+    from sklearn.metrics import roc_auc_score
+    return float(roc_auc_score(W, score))
+
+
+def estimate_propensity(Xtr, W, Xte, n_folds: int = PROPENSITY_FOLDS, seed: int = PROPENSITY_SEED):
+    """(cross-fitted e of the training rows, e of the evaluation rows, both UNCLIPPED) from a logistic
+    regression of W on the latents; the arm share when an arm has fewer rows than folds."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import StratifiedKFold
+
+    W = np.asarray(W).astype(int)
+    n1 = int(W.sum())
+    if min(n1, len(W) - n1) < n_folds:
+        share = float(W.mean()) if len(W) else 0.5
+        return np.full(len(W), share), np.full(len(Xte), share)
+    e_tr = np.empty(len(W))
+    for fit_idx, held in StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed).split(Xtr, W):
+        m = LogisticRegression(max_iter=1000).fit(Xtr[fit_idx], W[fit_idx])
+        e_tr[held] = m.predict_proba(Xtr[held])[:, 1]
+    e_te = LogisticRegression(max_iter=1000).fit(Xtr, W).predict_proba(Xte)[:, 1]
+    return e_tr, e_te
+
+
+def clip_propensity(e) -> np.ndarray:
+    return np.clip(np.asarray(e, dtype=float), PROPENSITY_CLIP_LOW, PROPENSITY_CLIP_HIGH)
+
+
 ORACLE_LEARNER = "oracle"
 NON_HEADLINE_LEARNERS = SECONDARY_LEARNERS + (ORACLE_LEARNER,)
 
@@ -911,7 +1025,7 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                             x_classifiers: Optional[Sequence[str]] = None,
                             oracle: Sequence[str] = (),
                             rule: Optional[str] = None, rule_split: str = "",
-                            rule_half_cut: float = ROI_THRESH):
+                            rule_half_cut: float = ROI_THRESH, propensity: str = "fixed"):
     """Score a representation on the Giles scale.
 
     Z is [n, d], row-aligned with labels_df (one row per lesion file). For
@@ -983,6 +1097,12 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     in their seed, ``redraw`` selects the stream). ``rule_half_cut`` is the
     cut of the graded coverage rules. Randomised allocation only: TE 1, RE 0,
     BIAS 0. Rows then carry ``rule`` (and ``rule_half_cut``).
+
+    ``propensity`` (Paper B, 31 Dec 2026; default "fixed", then nothing changes, column for column): "estimated"
+    or "simulator" gives the DR- and X-learners each trial's propensity instead of 0.5, estimated from the latents
+    (cross-fitted) or the simulator's own (see ``estimate_propensity`` and ``GilesTrial.propensity``), clipped
+    to [0.05, 0.95]; they are then allowed under allocation bias. Rows carry ``propensity``, ``alloc_auc``,
+    ``alloc_auc_true`` and ``share_clipped`` (the share of training rows whose propensity was clipped).
     """
     import pandas as pd
 
@@ -993,12 +1113,15 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
     redrawn = int(redraw) != 0 or float(redraw_subset) != 1.0
     redraw_cols = ({"redraw": int(redraw), "redraw_subset": float(redraw_subset)}
                    if redrawn else {})
-    if "dr" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
+    if propensity not in PROPENSITY_VERSIONS:
+        raise ValueError(f"propensity must be one of {PROPENSITY_VERSIONS}, got {propensity!r}")
+    if "dr" in learners and float(scenario.get("BIAS", 0.0)) != 0.0 and propensity == "fixed":
         raise ValueError("the DR-learner uses the known propensity 0.5 of a randomised trial; "
-                         f"scenario has BIAS = {scenario.get('BIAS')}")
-    if "x" in learners and float(scenario.get("BIAS", 0.0)) != 0.0:
+                         f"scenario has BIAS = {scenario.get('BIAS')} (use propensity='estimated' or 'simulator')")
+    if "x" in learners and float(scenario.get("BIAS", 0.0)) != 0.0 and propensity == "fixed":
         raise ValueError("the X-learner weighs its two effect models by the known propensity 0.5 of a "
-                         f"randomised trial; scenario has BIAS = {scenario.get('BIAS')}")
+                         f"randomised trial; scenario has BIAS = {scenario.get('BIAS')} "
+                         "(use propensity='estimated' or 'simulator')")
     x_run = set()
     if "x" in learners:
         x_run = {c for c in (classifiers if x_classifiers is None else x_classifiers)
@@ -1056,6 +1179,7 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
             name = DEFICIT_NAMES[d - 1]
             mask_tr = ((df_tr[f"{name}_W0"] == 1) | (df_tr[f"{name}_W1"] == 1)).to_numpy()
             mask_te = ((df_te[f"{name}_W0"] == 1) | (df_te[f"{name}_W1"] == 1)).to_numpy()
+            trial = None
             if rule_trials is None:
                 trial = GilesTrial(scenario["TE"], scenario["RE"], scenario["BIAS"],
                                    scenario["BIASTYPE"], k, redraw=redraw)
@@ -1077,12 +1201,26 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                                          "y_true": yt, "W": int(w), "Y": int(y), **scenario,
                                          **redraw_cols, **rule_cols})
             strata_te = strata_all[te_idx][mask_te] if strata_all is not None else None
+            e_tr, e_te, prop_cols = DR_PROPENSITY, DR_PROPENSITY, {}
+            if propensity != "fixed":
+                # Paper B (31 Dec 2026): the trial's propensity, estimated from the latents and true
+                est_tr, est_te = estimate_propensity(Xtr, W, Xte)
+                if trial is not None:
+                    true_tr, true_te = trial.propensity(sl_tr, pairs[d].centroids, sl_te)
+                else:                                   # a trial rule: randomised 1:1
+                    true_tr, true_te = np.full(len(Xtr), 0.5), np.full(len(Xte), 0.5)
+                use_tr, use_te = (est_tr, est_te) if propensity == "estimated" else (true_tr, true_te)
+                e_tr, e_te = clip_propensity(use_tr), clip_propensity(use_te)
+                prop_cols = {"propensity": propensity, "alloc_auc": _auc(est_tr, W),
+                             "alloc_auc_true": _auc(true_tr, W),
+                             "share_clipped": float(np.mean((use_tr < PROPENSITY_CLIP_LOW)
+                                                            | (use_tr > PROPENSITY_CLIP_HIGH)))}
 
             def _record(cname, learner, p1, p0, analysis):
                 row = {"deficit": name, "fold": k, "classifier": cname,
                        "learner": learner, "n_train": len(Xtr), "n_test": len(Xte),
                        "analysis": analysis,
-                       **scenario, **redraw_cols, **rule_cols, **score_predictions(p1, p0, true_ITE),
+                       **scenario, **redraw_cols, **rule_cols, **prop_cols, **score_predictions(p1, p0, true_ITE),
                        **effect_decomposition(p1, p0, true_ITE)}
                 if strata_te is not None:
                     row.update(stratified_pehe_paper(p1, p0, true_ITE, strata_te))
@@ -1108,9 +1246,11 @@ def evaluate_representation(Z: np.ndarray, labels_df, pairs: Dict[int, RoiPair],
                         p1, p0 = ESTIMATORS[cname](Xtr, W, Y, Xte)
                         p1, p0 = np.asarray(p1, float).ravel(), np.asarray(p0, float).ravel()
                     elif learner == "dr":
-                        p1, p0 = _fit_predict_dr(Xtr, W, Y, Xte, cname, dr_folds, dr_seed)
+                        p1, p0 = (_fit_predict_dr(Xtr, W, Y, Xte, cname, dr_folds, dr_seed) if not prop_cols
+                                  else _fit_predict_dr(Xtr, W, Y, Xte, cname, dr_folds, dr_seed, e=e_tr))
                     elif learner == "x":
-                        p1, p0 = _fit_predict_x(Xtr, W, Y, Xte, cname)
+                        p1, p0 = (_fit_predict_x(Xtr, W, Y, Xte, cname) if not prop_cols
+                                  else _fit_predict_x(Xtr, W, Y, Xte, cname, e=e_te))
                     else:
                         fit = _fit_predict_one_model if learner == "one" else _fit_predict_two_model
                         p1, p0 = fit(Xtr, W, Y, Xte, cname)
