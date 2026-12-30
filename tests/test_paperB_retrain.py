@@ -100,7 +100,7 @@ def test_launch_string_reaches_the_virtual_trial_hyper():
 
 # ---------------------------------------------------------------- site pool
 
-def _site_inputs(tmp_path, n_uclh=6, n_kch=5, d=4, kch_fold=-1):
+def _site_inputs(tmp_path, n_uclh=6, n_kch=5, d=4, kch_fold=-1, anat_all=False):
     rng = np.random.default_rng(0)
     uclh = [f"{i:016x}.nii.gz" for i in range(n_uclh)]
     kch = [f"sub-K{i}.nii.gz" for i in range(n_kch)]
@@ -117,13 +117,14 @@ def _site_inputs(tmp_path, n_uclh=6, n_kch=5, d=4, kch_fold=-1):
     tr = tr[::-1]                                                      # an order unlike the table's
     np.savez(tmp_path / "fold0.npz", Ztr=Z[tr], Zte=Z[te], tr_idx=np.array(tr), te_idx=np.array(te),
              files=np.array(names), fold=0, n_folds=2, eid="E13a", seed=0, channel="disconnectome")
-    m = len(kch)
+    anat_names = sorted(names) if anat_all else sorted(kch)
+    m = len(anat_names)
     np.savez(tmp_path / "anatomy.npz", overlaps=rng.random((m, 3, 2)).astype(np.float32),
              overlaps_network=rng.random((m, 3)).astype(np.float32),
              overlaps_receptor=rng.random((m, 3, 2)).astype(np.float32),
              overlaps_genetics=rng.random((m, 3, 2)).astype(np.float32),
              centroids=rng.random((m, 3)).astype(np.float32), volumes=rng.random(m) * 1000,
-             files=np.array(sorted(kch)), networks=np.array([1, 2, 3]), channel=np.array("disconnectome"),
+             files=np.array(anat_names), networks=np.array([1, 2, 3]), channel=np.array("disconnectome"),
              images_dir=np.array("/img"), threshold=np.array(0.5), modality=np.array("receptor"))
     return names, kch, Z, tr
 
@@ -161,6 +162,36 @@ def test_site_rows_outside_fold_minus_one_are_refused(tmp_path):
     with pytest.raises(SystemExit, match="must all be -1"):
         bsp.main(["--fold-file", str(tmp_path / "fold0.npz"), "--fold-table", str(tmp_path / "fold_table.csv"),
                   "--anatomy-cache", str(tmp_path / "anatomy.npz"), "--out", str(tmp_path / "p.npz")])
+
+
+def test_all_rows_pool_takes_every_image_of_the_fold_file(tmp_path, capsys):
+    """--all-rows (30 Dec): the training side from Ztr and the held-out images
+    from Zte, all from the same fold encoder; counts by site and side."""
+    bsp = _load("scripts/paperB/build_site_pool.py")
+    names, kch, Z, tr = _site_inputs(tmp_path, anat_all=True)
+    out = tmp_path / "all.npz"
+    assert bsp.main(["--fold-file", str(tmp_path / "fold0.npz"), "--fold-table", str(tmp_path / "fold_table.csv"),
+                     "--anatomy-cache", str(tmp_path / "anatomy.npz"), "--all-rows", "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "all rows: 11 of 11 images" in text
+    assert "by site: KCH 5, UCLH 6 (total 11)" in text
+    assert "by side: held out (fold 0) 3, training side 8 (total 11)" in text
+    assert "sub-K0" not in text
+    with np.load(out, allow_pickle=True) as p:
+        files = [str(f) for f in p["files"]]
+        assert sorted(files) == sorted(names) and len(p["Z"]) == 11
+        np.testing.assert_array_equal(p["Z"], Z[[names.index(f) for f in files]])   # Ztr and Zte rows
+        assert str(p["site_prefix"]) == "all"
+
+
+def test_all_rows_refuses_a_table_of_other_images(tmp_path):
+    bsp = _load("scripts/paperB/build_site_pool.py")
+    _site_inputs(tmp_path, anat_all=True)
+    t = (tmp_path / "fold_table.csv").read_text().splitlines()
+    (tmp_path / "fold_table.csv").write_text("\n".join(t[:-1]) + "\n")            # one image fewer
+    with pytest.raises(SystemExit, match="must be the same images"):
+        bsp.main(["--fold-file", str(tmp_path / "fold0.npz"), "--fold-table", str(tmp_path / "fold_table.csv"),
+                  "--anatomy-cache", str(tmp_path / "anatomy.npz"), "--all-rows", "--out", str(tmp_path / "p.npz")])
 
 
 # ---------------------------------------------------------------- toy check
