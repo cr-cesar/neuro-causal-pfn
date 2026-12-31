@@ -24,6 +24,12 @@ instead of encoding the maps again:
 4. the pool, written by build_fold_pool_cache.build_fold(extra_only=True): the
    same keys, shapes and scalars as the final model's pool.
 
+--all-rows (30 Dec 2026) takes every image of the fold file instead of one
+site: its training side (Ztr) and the images the fold holds out (Zte), all
+encoded by the same fold-k encoder. For E13a's fold 0 that is all 6,574 maps
+(KCH and UCLH); the row counts by site, by side and by fold-table fold are
+printed. The held-out images must carry the fold file's own fold in the table.
+
     python scripts/paperB/build_site_pool.py \\
         --fold-file .../E13a/E13a/seed0/folds/fold0.npz \\
         --fold-table .../allsite/fold_table_allsite.csv \\
@@ -79,24 +85,62 @@ def site_names(fold_table: str, prefix: str) -> List[str]:
     return names
 
 
-def site_latents(fold_file: str, names: List[str]) -> Dict:
-    """Z [n, d] of the site's rows from Ztr, in the order of ``names``, and the
-    fold file's metadata (no file names)."""
+def site_of(name: str, prefix: str) -> str:
+    """Site label of a map from its file name: KCH (``prefix``, sub-K), the
+    UCLH maps added on 7 Dec (sub-U), else the original UCLH maps."""
+    return "KCH" if name.startswith(prefix) else ("UCLH (added, sub-U)" if name.startswith("sub-U") else "UCLH")
+
+
+def all_names(fold_table: str, fold_file: str) -> Dict:
+    """Every image of the fold file (``--all-rows``): its training side and the
+    images it holds out. The fold table must list exactly the fold file's
+    images, and the held-out ones must carry the fold file's own fold."""
+    import pandas as pd
+
+    t = pd.read_csv(fold_table)
+    for c in ("filename", "fold"):
+        if c not in t.columns:
+            sys.exit(f"the fold table has no column {c!r}")
+    base = t["filename"].astype(str).map(os.path.basename)
+    if base.duplicated().any():
+        sys.exit(f"{int(base.duplicated().sum())} duplicated file names in the fold table")
+    fold_of = dict(zip(base, t["fold"].astype(int)))
     with np.load(fold_file, allow_pickle=False) as z:
         files = [os.path.basename(str(f)) for f in z["files"]]
-        tr_idx = np.asarray(z["tr_idx"])
+        te = [files[i] for i in np.asarray(z["te_idx"])]
+        k = int(z["fold"]) if "fold" in z.files else None
+    if set(files) != set(fold_of):
+        sys.exit(f"the fold table lists {len(fold_of)} images and the fold file {len(files)}; they must be the same images")
+    bad = sorted({fold_of[n] for n in te} - {k})
+    if bad:
+        sys.exit(f"the fold file holds out images of fold(s) {bad}, not only its own fold {k}")
+    return {"names": sorted(files), "held_out": set(te), "fold_of": fold_of, "fold": k}
+
+
+def site_latents(fold_file: str, names: List[str], held_out_ok: bool = False) -> Dict:
+    """Z [n, d] of the given rows in the order of ``names`` and the fold file's
+    metadata (no file names). Rows come from Ztr (training side); with
+    ``held_out_ok`` also from Zte (the images the fold holds out), which the
+    same fold encoder encoded."""
+    with np.load(fold_file, allow_pickle=False) as z:
+        files = [os.path.basename(str(f)) for f in z["files"]]
+        tr_idx, te_idx = np.asarray(z["tr_idx"]), np.asarray(z["te_idx"])
         Ztr = np.asarray(z["Ztr"], dtype=np.float32)
+        Zte = np.asarray(z["Zte"], dtype=np.float32)
         meta = {k: z[k].item() for k in z.files if z[k].ndim == 0}
-    if len(tr_idx) != len(Ztr):
-        sys.exit(f"{len(tr_idx)} training indices but {len(Ztr)} latent rows")
-    pos = {files[i]: r for r, i in enumerate(tr_idx)}
+    if len(tr_idx) != len(Ztr) or len(te_idx) != len(Zte):
+        sys.exit(f"{len(tr_idx)}/{len(te_idx)} training/held-out indices but {len(Ztr)}/{len(Zte)} latent rows")
+    pos = {files[i]: Ztr[r] for r, i in enumerate(tr_idx)}
+    if held_out_ok:
+        pos.update({files[i]: Zte[r] for r, i in enumerate(te_idx)})
     missing = [n for n in names if n not in pos]
     if missing:
-        sys.exit(f"{len(missing)} of {len(names)} site images are not on the training side of this fold")
-    Z = Ztr[[pos[n] for n in names]]
+        where = "in this fold file" if held_out_ok else "on the training side of this fold"
+        sys.exit(f"{len(missing)} of {len(names)} images are not {where}")
+    Z = np.stack([pos[n] for n in names]).astype(np.float32)
     if not np.isfinite(Z).all():
-        sys.exit("non-finite latents among the site's rows")
-    return {"Z": Z, "meta": meta, "n_files": len(files), "n_train": len(tr_idx)}
+        sys.exit("non-finite latents among the selected rows")
+    return {"Z": Z, "meta": meta, "n_files": len(files), "n_train": len(tr_idx), "n_held_out": len(te_idx)}
 
 
 def write_latents(path: str, Z: np.ndarray, names: List[str], meta: Dict, fold_file: str) -> None:
@@ -162,6 +206,8 @@ def main(argv=None) -> int:
     ap.add_argument("--fold-file", required=True, help="fold<k>.npz of the per-fold encoder (Ztr, tr_idx, files)")
     ap.add_argument("--fold-table", required=True, help="filename,group,rank,fold CSV the folds were made with")
     ap.add_argument("--site-prefix", default="sub-K", help="file-name prefix of the site's maps (KCH: sub-K)")
+    ap.add_argument("--all-rows", action="store_true",
+                    help="every image of the fold file (training side and held-out images), not one site")
     ap.add_argument("--anatomy-cache", default=None, help="existing anatomy cache holding every site map")
     ap.add_argument("--images-dir", default=None, help="folder of the maps (with --atlas-dir, instead of --anatomy-cache)")
     ap.add_argument("--atlas-dir", default=None)
@@ -178,16 +224,34 @@ def main(argv=None) -> int:
 
     from build_fold_pool_cache import build_fold
 
-    names = site_names(a.fold_table, a.site_prefix)
+    rows_by = {}
+    if a.all_rows:
+        info = all_names(a.fold_table, a.fold_file)
+        names = info["names"]
+    else:
+        names = site_names(a.fold_table, a.site_prefix)
     n_site = len(names)
     if a.limit:
         names = names[: a.limit]
-    lat = site_latents(a.fold_file, names)
+    lat = site_latents(a.fold_file, names, held_out_ok=a.all_rows)
     meta = lat["meta"]
     print(f"fold file: {meta.get('eid', '?')} seed {meta.get('seed', '?')} fold {meta.get('fold', '?')}, "
-          f"md5 {md5_prefix(a.fold_file)}, {lat['n_files']} images, {lat['n_train']} on the training side")
-    print(f"site rows ({a.site_prefix}*): {n_site} in the fold table, all fold -1, all on the training side; "
-          f"using {len(names)}; latents {lat['Z'].shape}")
+          f"md5 {md5_prefix(a.fold_file)}, {lat['n_files']} images, {lat['n_train']} on the training side, "
+          f"{lat['n_held_out']} held out")
+    if a.all_rows:
+        from collections import Counter
+
+        side = lambda n: f"held out (fold {info['fold']})" if n in info["held_out"] else "training side"
+        rows_by = {"site": dict(sorted(Counter(site_of(n, a.site_prefix) for n in names).items())),
+                   "side": dict(sorted(Counter(side(n) for n in names).items())),
+                   "fold_table_fold": {str(k): v for k, v in sorted(Counter(info["fold_of"][n] for n in names).items())}}
+        print(f"all rows: {len(names)} of {n_site} images of the fold file; latents {lat['Z'].shape}")
+        for what, c in rows_by.items():
+            print(f"  by {what.replace('_', ' ')}: " + ", ".join(f"{k} {v}" for k, v in c.items())
+                  + f" (total {sum(c.values())})")
+    else:
+        print(f"site rows ({a.site_prefix}*): {n_site} in the fold table, all fold -1, all on the training side; "
+              f"using {len(names)}; latents {lat['Z'].shape}")
     out = os.path.abspath(a.out)
     work = a.work_dir or os.path.join(os.path.dirname(out), "work_" + os.path.splitext(os.path.basename(out))[0])
     os.makedirs(work, exist_ok=True)
@@ -212,12 +276,12 @@ def main(argv=None) -> int:
     order = {n: i for i, n in enumerate(names)}
     idx = [order[os.path.basename(str(f))] for f in pool["files"]]
     if not np.array_equal(pool["Z"], lat["Z"][idx]):
-        sys.exit("the pool's latents differ from the fold file's Ztr rows")
-    pool["site_prefix"] = np.array(a.site_prefix)
+        sys.exit("the pool's latents differ from the fold file's latent rows")
+    pool["site_prefix"] = np.array("all" if a.all_rows else a.site_prefix)
     pool["n_site_rows"] = np.array(n_site)
     pool["source"] = np.array(json.dumps({"eid": str(meta.get("eid", "")), "seed": int(meta.get("seed", -1)),
                                           "fold": int(meta.get("fold", -1)), "fold_file_md5": md5_prefix(a.fold_file),
-                                          "limit": int(a.limit)}))
+                                          "limit": int(a.limit), "all_rows": bool(a.all_rows), "rows_by": rows_by}))
     if a.no_names:
         for k in NAME_KEYS:
             pool.pop(k, None)

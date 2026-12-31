@@ -15,6 +15,12 @@
 #   rt-toy   <seed>                    the toy-prior check on the same whole-range recipe (mixed precision, as the
 #                                      retraining), with its checkpoints scored (GPU; simulated data only)
 #
+# POOL (30 Dec): kch (default, the pool above) or all: every map of E13a seed S's fold 0, its training side and the
+# UCLH images fold 0 holds out, all encoded by the fold-0 encoder (6,574 maps: build_site_pool.py --all-rows). With
+# POOL=all the pool, run and score folders get "all" in their names, so nothing of the KCH runs is touched:
+#   POOL=all rt-pool 0;  POOL=all rt-train full <seed>;  POOL=all rt-score full <seed> 0
+# Every finished training also writes pfn.pt.sha256 (the weights' checksum, for copying them elsewhere).
+#
 # S (the encoder seed of the pool) defaults to 0: E13a seed 0's fold-0 encoder, as the final model's pool.
 # Every item skips what already exists and refuses to start a GPU item after NOT_AFTER (London time), so it ends
 # before the booking does. Logs hold aggregates only (counts, md5 prefixes, losses, PEHE); never a file name.
@@ -39,8 +45,10 @@ mkdir -p "$O/logs" "$O/pools" "$O/train" "$O/score" "$O/toy"
 ts() { TZ=Europe/London date '+%F %T %Z'; }
 md5p() { md5sum "$1" | cut -c1-12; }
 late() { [ "$(date +%s)" -gt "$(TZ=Europe/London date -d "$NOT_AFTER" +%s)" ]; }
-pool_path() { echo "$O/pools/kch_e13a_s$1_full/fold0.npz"; }
-run_dir() { echo "$O/train/$1_e13a$3_s$2"; }               # variant seed S
+POOL="${POOL:-kch}"
+case "$POOL" in kch) PK="" ;; all) PK="all_" ;; *) echo "POOL must be kch or all" >&2; exit 2 ;; esac
+pool_path() { if [ "$POOL" = all ]; then echo "$O/pools/all_e13a_s$1/fold0.npz"; else echo "$O/pools/kch_e13a_s$1_full/fold0.npz"; fi; }
+run_dir() { echo "$O/train/$1_${PK}e13a$3_s$2"; }          # variant seed S
 source "$VENV/bin/activate"
 clean() {  # the training checkout must be committed as it is
     [ "$(git -C "$HERE" status --porcelain --untracked-files=no | wc -l)" -eq 0 ] || { echo "$(ts) $HERE has local changes" >&2; return 1; }
@@ -54,11 +62,11 @@ item_pool() {
     mkdir -p "$(dirname "$P")"
     PYTHONPATH="$HERE/src" CUDA_VISIBLE_DEVICES="" python "$HERE/scripts/paperB/build_site_pool.py" \
         --fold-file "$F" --fold-table "$ALLSITE/fold_table_allsite.csv" \
-        --images-dir "$ALLSITE/Full data/disconnectomes" --atlas-dir "$ATLAS" \
-        ${REF_POOL:+--reference "$REF_POOL"} --out "$P" > "$O/logs/pool_s$S.log" 2>&1
+        --images-dir "$ALLSITE/Full data/disconnectomes" --atlas-dir "$ATLAS" $([ "$POOL" = all ] && echo --all-rows) \
+        ${REF_POOL:+--reference "$REF_POOL"} --out "$P" > "$O/logs/pool_${PK}s$S.log" 2>&1
     local rc=$?
-    grep -E "^(fold file|site rows|pool:|against|wrote|images:)" "$O/logs/pool_s$S.log" | sed 's|/[^ ]*/|.../|g'
-    [ $rc -eq 0 ] || { echo "$(ts) pool s$S failed rc=$rc (see $O/logs/pool_s$S.log)"; return 1; }
+    grep -E "^(fold file|site rows|all rows|  by |pool:|against|wrote|images:)" "$O/logs/pool_${PK}s$S.log" | sed 's|/[^ ]*/|.../|g'
+    [ $rc -eq 0 ] || { echo "$(ts) pool s$S failed rc=$rc (see $O/logs/pool_${PK}s$S.log)"; return 1; }
     md5p "$P" > "$P.md5"; echo "$(ts) pool s$S md5 $(cat "$P.md5")"
 }
 
@@ -83,18 +91,19 @@ item_train() {
     local t0; t0=$(date +%s)
     (cd "$HERE" && env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VENV="$VENV" OBJECTIVE=new FAMILY_W="0 1" \
         ATLAS_SRC="$ATLAS" SEED="$s" RUN_ITERS="$ITERS" RUN_CURRICULUM=loguniform ${extra[@]+"${extra[@]}"} \
-        JOBNAME="pb-e13a-$V-s$s" CACHE="$P" OUT="$D" bash scripts/audit_20261028/g4c_launch.sh) > "$O/logs/train_${V}_s$s.log" 2>&1
+        JOBNAME="pb-e13a-$V-${PK}s$s" CACHE="$P" OUT="$D" bash scripts/audit_20261028/g4c_launch.sh) > "$O/logs/train_${V}_${PK}s$s.log" 2>&1
     local rc=$? w=$(( $(date +%s) - t0 ))
-    grep -E "^(code_commit|launch tag|effective composition)|prior gate|iter (1|[0-9]*0000)/" "$O/logs/train_${V}_s$s.log" | tail -8
+    grep -E "^(code_commit|launch tag|effective composition)|prior gate|iter (1|[0-9]*0000)/" "$O/logs/train_${V}_${PK}s$s.log" | tail -8
     if [ $rc -ne 0 ] || [ ! -s "$D/pfn.pt" ]; then echo "$(ts) train $V s$s FAILED rc=$rc wall_s=$w"; return 1; fi
     printf '{"variant": "%s", "seed": %s, "pool_seed": %s, "wall_s": %s, "gpu_hours": %s, "checkpoint_md5": "%s"}\n' \
         "$V" "$s" "$S" "$w" "$(awk -v w="$w" 'BEGIN{printf "%.3f", w/3600}')" "$(md5p "$D/pfn.pt")" > "$D/run_wall.json"
-    echo "$(ts) train $V s$s done: wall_s=$w, checkpoint $(md5p "$D/pfn.pt"), $(grep -c -iE "traceback|nan loss" "$O/logs/train_${V}_s$s.log") error lines"
+    (cd "$D" && sha256sum pfn.pt > pfn.pt.sha256)
+    echo "$(ts) train $V s$s done: wall_s=$w, checkpoint $(md5p "$D/pfn.pt"), $(grep -c -iE "traceback|nan loss" "$O/logs/train_${V}_${PK}s$s.log") error lines"
 }
 
 item_score() {
     local V=${1:?variant} s=${2:?seed} L=${3:?latent seed} S=${4:-0} D C F m rc t
-    D=$(run_dir "$V" "$s" "$S"); C="$O/score/${V}_e13a${S}_s${s}_on_e13a$L"; F="$INPUTS/seed$L/folds"
+    D=$(run_dir "$V" "$s" "$S"); C="$O/score/${V}_${PK}e13a${S}_s${s}_on_e13a$L"; F="$INPUTS/seed$L/folds"
     [ -f "$C/DONE" ] && { echo "$(ts) score $V s$s on E13a s$L exists"; return 0; }
     late && { echo "$(ts) past $NOT_AFTER: not starting the scoring"; return 1; }
     [ -s "$D/pfn.pt" ] || { echo "$(ts) no checkpoint for $V s$s: run rt-train first" >&2; return 1; }
@@ -109,9 +118,9 @@ item_score() {
              --reps "$F" --data-dir "$ALLSITE/Full data" --atlas-dir "$SCORE_ATLAS" \
              --fold-table "$ALLSITE/fold_table_allsite.csv" --score-on validation --validation-table "$VALTABLE" \
              --modality $m --estimators "$D/pfn.pt" --only-estimators --save-predictions --out-root "$C/$m" ) \
-          > "$O/logs/score_${V}_s${s}_on${L}_$m.log" 2>&1 < /dev/null
+          > "$O/logs/score_${V}_${PK}s${s}_on${L}_$m.log" 2>&1 < /dev/null
         rc=$?; echo "$(ts) score $V s$s on E13a s$L $m rc=$rc wall_s=$(( $(date +%s) - t ))"
-        grep -iE "pehe" "$O/logs/score_${V}_s${s}_on${L}_$m.log" | grep -v -E "[0-9a-f]{12}|sub-" | tail -3
+        grep -iE "pehe" "$O/logs/score_${V}_${PK}s${s}_on${L}_$m.log" | grep -v -E "[0-9a-f]{12}|sub-" | tail -3
         [ $rc -eq 0 ] || return 1
     done
     date +%FT%T > "$C/DONE"

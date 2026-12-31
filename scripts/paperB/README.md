@@ -53,3 +53,21 @@ does not start a GPU item after `NOT_AFTER` (default 29 Dec 19:30 London). Outpu
 - `scripts/paperB/build_site_pool.py`: the pool converter.
 - `scripts/toy_prior/train_toy.py --precision amp` and `run_controls.sh wholerange`: the toy check on the
   retraining's recipe. Default float32, as job J and the three controls.
+
+## All 6,574 maps (30 Dec 2026)
+
+The current prior retrained on every map of E13a seed 0's fold 0 instead of the 2,393 KCH maps, so the number of
+lesions in the pool is the only difference from the KCH networks (`rt-train full 0-3` at 78b90a1).
+
+- `build_site_pool.py --all-rows`: fold 0's training side (`Ztr`) plus the UCLH images fold 0 holds out (`Zte`), all
+  encoded by the fold-0 encoder; prints the rows by site, by side and by fold-table fold (total 6,574).
+- `POOL=all` in `bc_retrain_item.sh`: pool, run and score folders named `all_...`; the KCH folders are untouched.
+  Every training now also writes `pfn.pt.sha256`.
+- `bc_allpool_launch.sh`: checks (code commit, imports, CUDA, input digests), the pool, phase 0 (seed 0, then its loss
+  against the KCH networks'), then seeds 1-3. One card flag (`/scratch0/ccornejo/PAPERB_HAS_CARD`) per training,
+  removed when it ends, with a gap so Paper A's runner starts its next job between trainings.
+
+```
+CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh --dry-run
+CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh
+```
