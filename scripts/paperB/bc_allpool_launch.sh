@@ -14,19 +14,25 @@
 #            250,000 finite losses, a drop of at least 1.0 from the first 1,000 updates to the last 5,000, and a mean
 #            loss of the last 5,000 within LOSS_TOL (default 0.25) of the KCH networks' 3.934-3.939
 #   seeds    1, 2, 3
-# Card (one flag per job): before each training the flag /scratch0/ccornejo/PAPERB_HAS_CARD is created (Paper A's runner
-# then starts nothing new), the training waits until no compute process above 1 GB is on the card (never starts beside
-# one; logs every hour), and the flag is removed as soon as the training ends. GAP seconds (default 180) then pass
-# before the next flag, so Paper A's runner, which polls every 60 s, starts its next job (numbers 7-8) between our
-# trainings. A flag held by another Paper B job is waited for and never removed; ours is removed on any exit.
+# Card (one flag per job; bc_card.sh, 31 Dec): before each training the flag /scratch0/ccornejo/PAPERB_HAS_CARD is created
+# atomically with this job's TAG (host and PID), so Paper A's runners start nothing new. The training then waits until no
+# ncpfold.score process exists and no python process of any size is on the card, both at two consecutive polls at least
+# CLEAR_GAP seconds apart (default 180; polls every CARD_POLL, default 60 s; logs every hour), so it never starts beside
+# a Paper A scoring, even one still in its CPU phase. The flag is removed as soon as the training ends. GAP seconds
+# (default 180) then pass before the next flag, so Paper A's runner, which polls every 60 s, starts its next job
+# (numbers 7-8) between our trainings; the wait above makes the next training wait for that job to end. A flag held by
+# another job is waited for and never removed; ours is removed on any exit (TERM and INT included).
 # No training starts after NOT_AFTER (default 1 Jan 20:00 London; the booking ends 1 Jan 23:50). The KCH trainings took
 # 80-90 minutes each with the card to themselves. Every pfn.pt gets pfn.pt.sha256 (weights only go to Myriad later).
 # Logs hold aggregates only. Run from a clean checkout of CODE_COMMIT:
 #   CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh --dry-run
 #   CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh
+# --card-check: one take and release of the card only (no checks, no pool, no training; CARD_HOLD seconds held, default
+# 0), for the tests with a fake pgrep and nvidia-smi. Run on beachcomber it takes the real flag.
 set -uo pipefail
 umask 077
-DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
+DRY=0; CARD_CHECK=0
+case "${1:-}" in --dry-run) DRY=1 ;; --card-check) CARD_CHECK=1 ;; "") ;; *) echo "usage: $0 [--dry-run|--card-check]" >&2; exit 2 ;; esac
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 B="${B:-/scratch0/ccornejo}"; MY="${MY:-$B/my}"
 export B VENV="${VENV:-$B/scorecheck_22dec/venv}"
@@ -45,6 +51,15 @@ say() { echo "$(ts) $*" | tee -a "$LOG"; }
 md5p() { md5sum "$1" | cut -c1-12; }
 late() { [ "$(date +%s)" -gt "$(TZ=Europe/London date -d "$NOT_AFTER" +%s)" ]; }
 run_dir() { echo "$O/train/full_all_e13a0_s$1"; }
+source "$HERE/scripts/paperB/bc_card.sh"   # ours, release, card_busy, take_card (CARD_POLL, CLEAR_GAP)
+cards() { trap 'release' EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; }
+
+if [ $CARD_CHECK -eq 1 ]; then
+    cards
+    say "card check: one take and release, no training (poll ${CARD_POLL}s, clear gap ${CLEAR_GAP}s)"
+    take_card || { say "card check: past $NOT_AFTER, nothing taken"; exit 1; }
+    sleep "${CARD_HOLD:-0}"; release; say "card check done"; exit 0
+fi
 
 # ---- checks (also the dry run) ----
 ok=1
@@ -72,32 +87,13 @@ say "checks passed | $(hostname -s) | code ${head:0:7} | $(python -c 'import tor
     "fold file $FOLD_MD5, fold table $TABLE_MD5, $n maps, atlas $am, ${free_gb} GB free"
 if [ $DRY -eq 1 ]; then
     say "dry run: pool (all $N_MAPS maps, E13a seed 0 fold 0) -> phase 0 = seed 0 + loss check -> seeds" \
-        "$(echo $SEEDS | cut -d' ' -f2-); card flag per training, gap ${GAP}s; last start $NOT_AFTER; out $O"
+        "$(echo $SEEDS | cut -d' ' -f2-); card flag per training, then no ncpfold.score and no python on the card at" \
+        "two polls ${CLEAR_GAP}s apart (poll ${CARD_POLL}s), gap ${GAP}s; last start $NOT_AFTER; out $O"
     exit 0
 fi
 
-# ---- the card: one flag per training ----
-ours() { [ -f "$FLAG" ] && [ "$(cat "$FLAG" 2>/dev/null)" = "$TAG" ]; }
-release() { if ours; then rm -f "$FLAG"; say "flag removed"; fi; }
-trap 'release' EXIT
-take_card() {  # 0 with the flag ours and the card free; 1 once NOT_AFTER has passed
-    local said=0 t0 w h=0 busy
-    until ( set -C; echo "$TAG" > "$FLAG" ) 2>/dev/null; do
-        late && return 1
-        [ $said = 0 ] && { say "another Paper B job holds the card flag; waiting for it"; said=1; }
-        sleep 60
-    done
-    say "flag set: Paper A's runner starts nothing new"
-    t0=$(date +%s)
-    while :; do
-        busy=$(nvidia-smi --query-compute-apps=used_memory --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
-        [ "$busy" -eq 0 ] && { say "card free"; return 0; }
-        late && { release; return 1; }
-        w=$(( $(date +%s) - t0 ))
-        [ $(( w / 3600 )) -gt $h ] && { h=$(( w / 3600 )); say "card still in use after $h h; waiting (never starts beside another job)"; }
-        sleep 60
-    done
-}
+# ---- the card: one flag per training (bc_card.sh) ----
+cards
 train() {  # seed: one training under its own flag
     local s=$1 rc
     [ -s "$(run_dir "$s")/pfn.pt" ] && { say "seed $s exists: $(cat "$(run_dir "$s")/pfn.pt.sha256" 2>/dev/null | cut -c1-16)"; return 0; }
