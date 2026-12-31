@@ -71,3 +71,13 @@ lesions in the pool is the only difference from the KCH networks (`rt-train full
 CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh --dry-run
 CODE_COMMIT=<sha> bash scripts/paperB/bc_allpool_launch.sh
 ```
+
+31 Dec 2026, before any launch:
+
+- Card wait (`bc_card.sh`, sourced by the launcher): after taking the flag (atomic, with host and PID in its tag), a
+  training waits until no `ncpfold.score` process exists and no python process of any size is on the card, both at two
+  consecutive polls at least 3 minutes apart (`CLEAR_GAP`, polls every `CARD_POLL`); the 1,000 MiB threshold is gone.
+  `--card-check` runs one take and release only (tests: `tests/test_paperB_card_guard.py`, fake pgrep and nvidia-smi).
+- Scoring guard: with `POOL=all`, `rt-score` exits with code 2 and runs nothing. The all-maps pool holds the latents of
+  every UCLH image (all 1,291 validation images and all 2,828 test images of folds 0-9), so that network may be scored
+  only on external images, which this script never scores.

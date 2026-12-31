@@ -17,8 +17,12 @@
 #
 # POOL (30 Dec): kch (default, the pool above) or all: every map of E13a seed S's fold 0, its training side and the
 # UCLH images fold 0 holds out, all encoded by the fold-0 encoder (6,574 maps: build_site_pool.py --all-rows). With
-# POOL=all the pool, run and score folders get "all" in their names, so nothing of the KCH runs is touched:
-#   POOL=all rt-pool 0;  POOL=all rt-train full <seed>;  POOL=all rt-score full <seed> 0
+# POOL=all the pool and run folders get "all" in their names, so nothing of the KCH runs is touched:
+#   POOL=all rt-pool 0;  POOL=all rt-train full <seed>
+# Scoring guard (31 Dec): with POOL=all, rt-score refuses to run (exit 2). The all-maps network was trained on the
+# latents of every UCLH image, the 1,291 validation images and all 2,828 test images of folds 0-9 included, so it may be
+# scored only on external images. rt-score scores UCLH validation images (ncpfold.score scores only UCLH validation or
+# test images), so it never scores this network; its external scoring runs elsewhere, from the copied weights.
 # Every finished training also writes pfn.pt.sha256 (the weights' checksum, for copying them elsewhere).
 #
 # S (the encoder seed of the pool) defaults to 0: E13a seed 0's fold-0 encoder, as the final model's pool.
@@ -103,6 +107,12 @@ item_train() {
 
 item_score() {
     local V=${1:?variant} s=${2:?seed} L=${3:?latent seed} S=${4:-0} D C F m rc t
+    if [ "$POOL" = all ]; then
+        echo "$(ts) rt-score refused: POOL=all. The all-maps network was trained on the latents of every UCLH image" \
+             "(all validation and all test images), so it may be scored only on external images; rt-score scores UCLH" \
+             "validation images. Nothing was run." >&2
+        return 2
+    fi
     D=$(run_dir "$V" "$s" "$S"); C="$O/score/${V}_${PK}e13a${S}_s${s}_on_e13a$L"; F="$INPUTS/seed$L/folds"
     [ -f "$C/DONE" ] && { echo "$(ts) score $V s$s on E13a s$L exists"; return 0; }
     late && { echo "$(ts) past $NOT_AFTER: not starting the scoring"; return 1; }

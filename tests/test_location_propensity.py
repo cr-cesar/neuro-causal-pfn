@@ -56,6 +56,32 @@ def test_true_propensity_matches_the_simulator(bias):
         assert det.any() and (~det).any()
 
 
+@pytest.mark.parametrize("bias", [0.25, 0.4, 0.75])
+def test_true_propensity_when_arm_1_has_the_lower_centroid(bias):
+    """The other branch of the location allocation (audit of 31 Dec): the pair's subnetwork with the higher centroid
+    is index 0, so the allocated rows (the upper end of the axis) get group 0 and P(W = 1) = 1 - q. The propensity is
+    the mirror of _fake_pair's, row by row, and matches the simulator's allocation frequency."""
+    sl, ev = _slice(), _slice(n=25, seed=1)
+    up = _fake_pair().centroids
+    low = tuple([c[1], c[0]] for c in up)
+    assert int(np.argmax(up[0])) == 1 and int(np.argmax(low[0])) == 0
+    e_up, ev_up = gr.GilesTrial(1.0, 0.0, bias, "observed", 0).propensity(sl, up, ev)
+    e, e_ev = gr.GilesTrial(1.0, 0.0, bias, "observed", 0).propensity(sl, low, ev)
+    assert np.allclose(e, 1 - e_up) and np.allclose(e_ev, 1 - ev_up)
+    draws = np.array([gr.GilesTrial(1.0, 0.0, bias, "observed", k).simulate(sl, low)[0] for k in range(600)])
+    freq = draws.mean(axis=0)
+    assert np.abs(freq - e).max() < 0.09
+    det = (e == 0) | (e == 1)
+    assert np.array_equal(freq[det], e[det])
+    # equal spans on the three axes: the trial's axis is x; arm 1 is now less likely the higher the centroid
+    o = np.argsort(sl["centroid_x"].to_numpy())
+    assert (np.diff(e[o]) <= 1e-12).all() and e[o][0] > e[o][-1]
+    if bias <= 0.5:
+        assert e.min() == pytest.approx(0.5 - bias) and e.max() == pytest.approx(0.5 + bias)
+    else:
+        assert det.any() and (~det).any()
+
+
 def test_true_propensity_of_evaluation_rows_and_unobserved_bias():
     sl, ev = _slice(seed=0), _slice(n=25, seed=1)
     cents = _fake_pair().centroids
@@ -91,6 +117,30 @@ def test_estimated_propensity_is_cross_fitted_and_auc():
     W_tiny = np.zeros(400, int); W_tiny[:3] = 1
     e2, e2_te = gr.estimate_propensity(X, W_tiny, X[:4])
     assert np.allclose(e2, 3 / 400) and np.isnan(gr._auc(e2, W_tiny))
+
+
+def test_estimated_propensity_of_each_row_comes_from_a_fit_without_its_fold():
+    """Out of fold, checked fit by fit (audit of 31 Dec): with the module's folds (PROPENSITY_FOLDS stratified,
+    PROPENSITY_SEED), each training row's estimate equals the prediction of a logistic regression fitted on the
+    other folds only, never that of a fit that saw the row; every row is held out exactly once; the evaluation
+    rows' estimate is that of one fit on every training row."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import StratifiedKFold
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(250, 4))
+    W = (rng.random(250) < 1 / (1 + np.exp(-2.0 * X[:, 0]))).astype(int)
+    Xte = rng.normal(size=(15, 4))
+    e, e_te = gr.estimate_propensity(X, W, Xte)
+    held_out = np.zeros(250, int)
+    full = LogisticRegression(max_iter=1000).fit(X, W)
+    folds = StratifiedKFold(n_splits=gr.PROPENSITY_FOLDS, shuffle=True, random_state=gr.PROPENSITY_SEED)
+    for fit_idx, held in folds.split(X, W):
+        held_out[held] += 1
+        without = LogisticRegression(max_iter=1000).fit(X[fit_idx], W[fit_idx]).predict_proba(X[held])[:, 1]
+        np.testing.assert_allclose(e[held], without, rtol=0, atol=1e-10)
+        assert np.abs(e[held] - full.predict_proba(X[held])[:, 1]).max() > 1e-4
+    assert (held_out == 1).all()
+    np.testing.assert_allclose(e_te, full.predict_proba(Xte)[:, 1], rtol=0, atol=1e-10)
 
 
 def test_dr_and_x_with_a_constant_propensity_array_are_unchanged(sk_test):
